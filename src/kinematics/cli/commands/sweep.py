@@ -2,14 +2,19 @@
 File-to-file sweep command service.
 """
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from kinematics.cli.io.loaders import load_geometry
-from kinematics.cli.io.results_writer import SolutionFrame, create_writer_for_path
+from kinematics.cli.io.results_writer import (
+    MetadataKey,
+    SolutionFrame,
+    create_writer_for_path,
+)
 from kinematics.cli.io.sweep_loader import load_sweep
 from kinematics.core.coordinates import target_export_column_name
-from kinematics.core.export import flatten_positions
+from kinematics.core.export import flatten_positions, grid_index_column_name
 from kinematics.core.metrics.main import AxleMetricRows, MetricRow, flatten_metric_rows
 from kinematics.core.metrics.registry import flat_specs_for_suspension
 from kinematics.core.suspensions.base import Suspension
@@ -75,10 +80,19 @@ def run_sweep_files(
         )
 
     evaluated = solve_evaluated_sweep(suspension, sweep_config)
+    extra_metadata: dict[str, str] = {}
+    if sweep_config.grid is not None:
+        extra_metadata[MetadataKey.GRID_AXES.value] = json.dumps(
+            list(sweep_config.grid.axis_names)
+        )
+        extra_metadata[MetadataKey.GRID_SHAPE.value] = json.dumps(
+            list(sweep_config.grid.shape)
+        )
     writer = create_writer_for_path(
         output_path,
         geometry_path=str(geometry_path),
         sweep_path=str(sweep_path),
+        **extra_metadata,
     )
     output_points = suspension.output_points()
     metric_specs = flat_specs_for_suspension(suspension)
@@ -90,6 +104,18 @@ def run_sweep_files(
             strict=False,
         )
     ):
+        grid_indices = (
+            {
+                grid_index_column_name(axis_name): coord
+                for axis_name, coord in zip(
+                    sweep_config.grid.axis_names,
+                    sweep_config.grid.step_indices(index),
+                    strict=True,
+                )
+            }
+            if sweep_config.grid is not None
+            else {}
+        )
         writer.add_frame(
             index,
             SolutionFrame(
@@ -104,6 +130,7 @@ def run_sweep_files(
                 target_coordinate_units={
                     column: target.coordinate.unit for column, target in target_columns
                 },
+                grid_indices=grid_indices,
             ),
         )
     writer.write()

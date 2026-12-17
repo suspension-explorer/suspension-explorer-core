@@ -62,7 +62,7 @@ from kinematics.core.sweep import (
     solve_evaluated_sweep,
     solve_sweep,
 )
-from kinematics.core.targeting import SweepConfig
+from kinematics.core.targeting import SweepConfig, SweepGrid
 
 if TYPE_CHECKING:
     from kinematics.core.steering_response import (
@@ -171,6 +171,23 @@ class AnalyzedSteeringResponseAxis:
 
 
 @dataclass(frozen=True)
+class SweepGridAxisInfo:
+    """Transport-safe metadata for one axis of a structured grid sweep."""
+
+    name: str
+    size: int
+    parameter_indices: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class SweepGridInfo:
+    """Transport-safe grid layout for a multi-dimensional sweep analysis."""
+
+    shape: tuple[int, ...]
+    axes: tuple[SweepGridAxisInfo, ...]
+
+
+@dataclass(frozen=True)
 class AnalyzedFrame:
     """One solved and analyzed sweep step."""
 
@@ -181,6 +198,7 @@ class AnalyzedFrame:
     world_space: WorldSpace | None
     solver: SolverInfo
     steering_response_axes: tuple[AnalyzedSteeringResponseAxis, ...] = ()
+    grid_indices: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -225,11 +243,29 @@ class SweepAnalysis:
     wheel_references: list[WheelReferences]
     diagnostics: list[DiagnosticIssue]
     frames: list[AnalyzedFrame] = field(default_factory=list)
+    grid: SweepGridInfo | None = None
 
     @property
     def steps(self) -> int:
         """Return the number of solved frames."""
         return len(self.frames)
+
+
+def _sweep_grid_info(grid: SweepGrid | None) -> SweepGridInfo | None:
+    """Convert internal grid metadata to transport-safe analysis info."""
+    if grid is None:
+        return None
+    return SweepGridInfo(
+        shape=grid.shape,
+        axes=tuple(
+            SweepGridAxisInfo(
+                name=axis.name,
+                size=axis.size,
+                parameter_indices=axis.parameter_indices,
+            )
+            for axis in grid.axes
+        ),
+    )
 
 
 def _suspension_info(suspension: Suspension) -> SuspensionInfo:
@@ -569,6 +605,11 @@ def analyze_evaluated_sweep(
                 steering_response_axes=tuple(
                     _analyzed_steering_response_axis(result) for result in steering_axes
                 ),
+                grid_indices=(
+                    sweep_config.grid.step_indices(index)
+                    if sweep_config.grid is not None
+                    else None
+                ),
             )
         )
 
@@ -619,6 +660,7 @@ def analyze_evaluated_sweep(
         wheel_references=wheel_references(assembly),
         diagnostics=diagnostics,
         frames=frames,
+        grid=_sweep_grid_info(sweep_config.grid),
     )
 
 

@@ -39,6 +39,8 @@ class MetadataKey(Enum):
     GEOMETRY_HASH = "geometry_hash"
     SWEEP_HASH = "sweep_hash"
     COLUMN_UNITS = "column_units"
+    GRID_AXES = "grid_axes"
+    GRID_SHAPE = "grid_shape"
 
 
 class SupportedFormat(Enum):
@@ -90,6 +92,7 @@ class SolutionFrame:
     metric_specs: dict[str, MetricSpec] = field(default_factory=dict)
     target_coordinates: dict[str, float] = field(default_factory=dict)
     target_coordinate_units: dict[str, str] = field(default_factory=dict)
+    grid_indices: dict[str, int] = field(default_factory=dict)
 
 
 class BaseResultsWriter(ABC):
@@ -150,6 +153,8 @@ class BaseResultsWriter(ABC):
         row: dict[str, Any] = {
             StandardColumn.STEP_INDEX.value: int(frame_index),
         }
+        for column_name, axis_index in frame.grid_indices.items():
+            row[column_name] = int(axis_index)
         row[StandardColumn.SOLVER_CONVERGED.value] = frame.solver_info.converged
         row[StandardColumn.SOLVER_MAX_RESIDUAL.value] = frame.solver_info.max_residual
         row[StandardColumn.SOLVER_NFEV.value] = frame.solver_info.nfev
