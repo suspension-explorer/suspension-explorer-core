@@ -1,6 +1,10 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 
+from kinematics.cli.io.loaders import load_geometry
+from kinematics.cli.io.sweep_loader import load_sweep
 from kinematics.core.constraints import DistanceConstraint
 from kinematics.core.coordinates import CoordinateAxis, PointCoordinate
 from kinematics.core.enums import Axis, PointID, Scope, TargetValueMode
@@ -17,7 +21,10 @@ from kinematics.core.solver import (
     solve_suspension_sweep,
 )
 from kinematics.core.state import SuspensionState
+from kinematics.core.sweep import solve_sweep
 from kinematics.core.targeting import SweepConfig
+
+DATA_DIR = Path(__file__).parent.parent / "data"
 
 
 @pytest.fixture
@@ -222,4 +229,80 @@ def test_solve_sweep_rejects_converged_infeasible_target(
             sweep_config=SweepConfig([[infeasible_target]]),
             derived_manager=make_noop_derived_manager(),
             finalize_state=lambda positions: None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("geometry_file", "sweep_file"),
+    [
+        ("axle_geometry_rocker.yaml", "axle_rocker_sweep.yaml"),
+        ("geometry.yaml", "sweep.yaml"),
+        ("corner_rocker_damper_geometry.yaml", "corner_steer_bump_sweep.yaml"),
+    ],
+)
+def test_predictor_warm_start_reduces_nfev_and_preserves_states(
+    monkeypatch: pytest.MonkeyPatch,
+    geometry_file: str,
+    sweep_file: str,
+) -> None:
+    import kinematics.core.solver as solver_module
+
+    suspension = load_geometry(DATA_DIR / geometry_file)
+    sweep_config = load_sweep(DATA_DIR / sweep_file, suspension)
+
+    predicted_states, predicted_stats = solve_sweep(suspension, sweep_config)
+
+    monkeypatch.setattr(
+        solver_module,
+        "_predict_initial_guess",
+        lambda _computer, _x_prev2, x_prev1, *_rest: x_prev1,
+    )
+    baseline_states, baseline_stats = solve_sweep(suspension, sweep_config)
+
+    assert sum(stat.nfev for stat in predicted_stats) <= sum(
+        stat.nfev for stat in baseline_stats
+    )
+    assert len(predicted_states) == len(baseline_states)
+    for predicted_state, baseline_state in zip(
+        predicted_states,
+        baseline_states,
+        strict=True,
+    ):
+        for point_id in baseline_state.positions:
+            np.testing.assert_allclose(
+                predicted_state.positions[point_id].data,
+                baseline_state.positions[point_id].data,
+                rtol=0.0,
+                atol=1e-9,
+            )
+
+
+def test_predictor_warm_start_handles_direction_reversal_and_nonuniform_steps(
+    simple_positions,
+    simple_constraints,
+) -> None:
+    initial_state = SuspensionState(
+        positions=simple_positions,
+        free_points={PointID.LOWER_WISHBONE_OUTBOARD},
+    )
+    displacements = [0.0, 0.25, 0.75, 0.75, -0.5, -0.75]
+    targets = [
+        PointCoordinate(
+            PointID.LOWER_WISHBONE_OUTBOARD, CoordinateAxis(Axis.Z), Scope.CORNER
+        ).target(displacement, TargetValueMode.RELATIVE)
+        for displacement in displacements
+    ]
+
+    states, stats = solve_suspension_sweep(
+        initial_state=initial_state,
+        constraints=simple_constraints,
+        sweep_config=SweepConfig([targets]),
+        derived_manager=make_noop_derived_manager(),
+        finalize_state=lambda positions: None,
+    )
+
+    assert all(stat.converged for stat in stats)
+    for state, displacement in zip(states, displacements, strict=True):
+        assert state.positions[PointID.LOWER_WISHBONE_OUTBOARD][Axis.Z] == (
+            pytest.approx(displacement, abs=1e-9)
         )

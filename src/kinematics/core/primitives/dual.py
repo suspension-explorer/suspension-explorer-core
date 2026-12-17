@@ -17,6 +17,7 @@ import numpy as np
 
 from kinematics.core.primitives.geometry import (
     ArrayBacked,
+    cross3,
     extract_array,
     try_extract_array,
 )
@@ -337,19 +338,22 @@ def _dual_dot(a, b, out=None):
     their raw arrays and treating them as constants (zero derivative).
     """
     if isinstance(a, DualVec3):
-        a_val, a_deriv = a.val, a.deriv
+        if isinstance(b, DualVec3):
+            val = np.dot(a.val, b.val)
+            deriv = np.dot(a.deriv, b.val) + np.dot(a.val, b.deriv)
+        else:
+            b_val = extract_array(b)
+            val = np.dot(a.val, b_val)
+            deriv = np.dot(a.deriv, b_val)
+    elif isinstance(b, DualVec3):
+        a_val = extract_array(a)
+        val = np.dot(a_val, b.val)
+        deriv = np.dot(a_val, b.deriv)
     else:
         a_val = extract_array(a)
-        a_deriv = np.zeros(3, dtype=np.float64)
-
-    if isinstance(b, DualVec3):
-        b_val, b_deriv = b.val, b.deriv
-    else:
         b_val = extract_array(b)
-        b_deriv = np.zeros(3, dtype=np.float64)
-
-    val = np.dot(a_val, b_val)
-    deriv = np.dot(a_deriv, b_val) + np.dot(a_val, b_deriv)
+        val = np.dot(a_val, b_val)
+        deriv = 0.0
     return DualScalar(float(val), float(deriv))
 
 
@@ -359,21 +363,24 @@ def _dual_cross(a, b, axisa=-1, axisb=-1, axisc=-1, axis=None):
 
     d(cross(a, b)) = cross(a', b) + cross(a, b')
     """
+    # Cross is bilinear, so its derivative follows the product rule.
     if isinstance(a, DualVec3):
-        a_val, a_deriv = a.val, a.deriv
+        if isinstance(b, DualVec3):
+            val = cross3(a.val, b.val)
+            deriv = cross3(a.deriv, b.val) + cross3(a.val, b.deriv)
+        else:
+            b_val = extract_array(b)
+            val = cross3(a.val, b_val)
+            deriv = cross3(a.deriv, b_val)
+    elif isinstance(b, DualVec3):
+        a_val = extract_array(a)
+        val = cross3(a_val, b.val)
+        deriv = cross3(a_val, b.deriv)
     else:
         a_val = extract_array(a)
-        a_deriv = np.zeros(3, dtype=np.float64)
-
-    if isinstance(b, DualVec3):
-        b_val, b_deriv = b.val, b.deriv
-    else:
         b_val = extract_array(b)
-        b_deriv = np.zeros(3, dtype=np.float64)
-
-    # Cross is bilinear, so its derivative follows the product rule.
-    val = np.cross(a_val, b_val)
-    deriv = np.cross(a_deriv, b_val) + np.cross(a_val, b_deriv)
+        val = cross3(a_val, b_val)
+        deriv = np.zeros(3, dtype=np.float64)
     return DualVec3(val, deriv)
 
 
@@ -449,7 +456,11 @@ def cross(a: DualVec3 | np.ndarray, b: DualVec3 | np.ndarray) -> DualVec3 | np.n
     """Typed cross product supporting dual-vector operands."""
     if isinstance(a, DualVec3) or isinstance(b, DualVec3):
         return _dual_cross(a, b)
-    return np.cross(extract_array(a), extract_array(b))
+    a_arr = extract_array(a)
+    b_arr = extract_array(b)
+    if a_arr.shape == (3,) and b_arr.shape == (3,):
+        return cross3(a_arr, b_arr)
+    return np.cross(a_arr, b_arr)
 
 
 def norm(v: DualVec3) -> DualScalar:
