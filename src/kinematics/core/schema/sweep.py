@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, override
 
@@ -25,6 +27,7 @@ from kinematics.core.coordinates import (
     CoordinateType,
     CoordinateVector,
     PointCoordinate,
+    ScalarCoordinate,
     validate_sweep_controls,
 )
 from kinematics.core.enums import (
@@ -47,6 +50,8 @@ from kinematics.core.targeting import (
     ACTUATOR_POSITION_TARGET_IDS,
     ELEMENT_LENGTH_TARGET_IDS,
     SweepConfig,
+    SweepGrid,
+    SweepGridAxis,
 )
 
 if TYPE_CHECKING:
@@ -276,6 +281,55 @@ class SweepAnalysisSpec(BaseModel):
     )
 
 
+_AXIS_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+class SweepAxisSpec(BaseModel):
+    """One independent dimension of a Cartesian grid sweep."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    steps: int | None = Field(default=None, ge=1)
+    targets: list[SweepTargetSpec] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_name(self) -> SweepAxisSpec:
+        if not _AXIS_NAME_PATTERN.match(self.name):
+            raise ValueError(
+                f"Sweep axis name '{self.name}' must be a non-empty lowercase "
+                "snake_case identifier (matching ^[a-z][a-z0-9_]*$)."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_no_holds(self) -> SweepAxisSpec:
+        held = [target.coordinate_name for target in self.targets if target.hold]
+        if held:
+            names = ", ".join(held)
+            raise ValueError(
+                f"Sweep axis '{self.name}' cannot contain held targets ({names}); "
+                "place held coordinates in top-level 'holds'."
+            )
+        return self
+
+    def expand_target_values(self, default_steps: int | None) -> list[list[float]]:
+        """Expand all targets on this axis and verify they share one length."""
+        resolved_steps = self.steps if self.steps is not None else default_steps
+        sequences = [target.expand_values(resolved_steps) for target in self.targets]
+        lengths = {len(sequence) for sequence in sequences}
+        if len(lengths) > 1:
+            raise ValueError(
+                f"Sweep axis '{self.name}': all targets must have the same length, "
+                f"got: {sorted(lengths)}"
+            )
+        if not sequences or len(sequences[0]) < 1:
+            raise ValueError(
+                f"Sweep axis '{self.name}' must expand to at least one value."
+            )
+        return sequences
+
+
 class SweepSpec(BaseModel):
     """Validated sweep file or API specification."""
 
@@ -283,7 +337,9 @@ class SweepSpec(BaseModel):
 
     version: int = 1
     steps: int | None = Field(default=None, ge=1)
-    targets: list[SweepTargetSpec] = Field(min_length=1)
+    targets: list[SweepTargetSpec] = Field(default_factory=list)
+    axes: list[SweepAxisSpec] = Field(default_factory=list)
+    holds: list[SweepTargetSpec] = Field(default_factory=list)
     analysis: SweepAnalysisSpec = Field(default_factory=SweepAnalysisSpec)
 
     @model_validator(mode="after")
@@ -293,14 +349,77 @@ class SweepSpec(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def check_swept_target(self) -> SweepSpec:
+    def check_sweep_definition(self) -> SweepSpec:
+        has_targets = "targets" in self.model_fields_set or bool(self.targets)
+        has_axes = "axes" in self.model_fields_set or bool(self.axes)
+        has_holds = "holds" in self.model_fields_set or bool(self.holds)
+
+        if has_targets and has_axes:
+            raise ValueError("Sweep cannot specify both 'targets' and 'axes'.")
+        if has_targets and has_holds:
+            raise ValueError(
+                "Sweep cannot combine 'targets' with 'holds'; place held "
+                "coordinates inside 'targets' with 'hold: true'."
+            )
+
+        if has_axes:
+            if not self.axes:
+                raise ValueError("Grid sweep 'axes' must contain at least one axis.")
+            seen_names: set[str] = set()
+            for axis in self.axes:
+                if axis.name in seen_names:
+                    raise ValueError(f"Duplicate sweep axis name '{axis.name}'.")
+                seen_names.add(axis.name)
+            non_held = [
+                hold_spec.coordinate_name
+                for hold_spec in self.holds
+                if not hold_spec.hold
+            ]
+            if non_held:
+                names = ", ".join(non_held)
+                raise ValueError(
+                    f"Every entry in 'holds' must set 'hold: true' (invalid: {names})."
+                )
+            return self
+
+        if has_holds:
+            raise ValueError(
+                "Top-level 'holds' can only be used with grid sweep 'axes'."
+            )
+        if not self.targets:
+            raise ValueError("Sweep must specify either 'targets' or 'axes'.")
         if not any(not target.hold for target in self.targets):
             raise ValueError("A sweep requires at least one non-held target.")
         return self
 
+    @model_serializer(mode="wrap")
+    def serialize_sweep_mode(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> dict[str, Any]:
+        """Omit unused 1D or grid fields so dumped specs round-trip cleanly."""
+        data = dict(handler(self))
+        if self.axes:
+            data.pop("targets", None)
+            if not self.holds:
+                data.pop("holds", None)
+        else:
+            data.pop("axes", None)
+            data.pop("holds", None)
+        return data
+
+    @property
+    def is_grid(self) -> bool:
+        """Whether this specification defines a Cartesian grid sweep."""
+        return bool(self.axes)
+
     @property
     def n_steps(self) -> int:
-        """Return the validated number of values in each target dimension."""
+        """Return the validated total number of sweep steps."""
+        if self.axes:
+            return math.prod(
+                len(axis.expand_target_values(self.steps)[0]) for axis in self.axes
+            )
         sequences = _expanded_swept_values(self)
         return len(sequences[0]) if sequences else 0
 
@@ -318,114 +437,185 @@ def _expanded_swept_values(spec: SweepSpec) -> list[list[float]]:
     return sequences
 
 
-def build_sweep_config(  # noqa: PLR0915 - known long; split when next changed
+def _resolve_direction(direction_spec: DirectionSpec) -> CoordinateDirection:
+    """Resolve a direction spec to an axis or normalized vector direction."""
+    unit_vector = direction_spec.to_unit_vector()
+    axis = vector_to_axis(unit_vector)
+    if axis is not None:
+        return CoordinateAxis(axis)
+    return CoordinateVector(Direction3(unit_vector))
+
+
+def _resolve_target_coordinate(
+    target_spec: SweepTargetSpec,
+    suspension: Suspension | None,
+) -> ScalarCoordinate | None:
+    """Resolve one target specification to its scalar coordinate.
+
+    Returns ``None`` only when an unsteered suspension encounters an explicit
+    rack hold, which is already satisfied by construction.
+    """
+    if isinstance(target_spec, ElementLengthTargetSpec):
+        if suspension is None:
+            raise ValueError(
+                f"Element target '{target_spec.element}' requires a "
+                "suspension context to resolve its endpoints."
+            )
+        return suspension.resolve_drive_coordinate(
+            target_spec.element,
+            target_spec.side,
+            CoordinateType.ELEMENT_LENGTH,
+        )
+
+    direction = _resolve_direction(target_spec.direction)
+
+    if isinstance(target_spec, ActuatorPositionTargetSpec):
+        if suspension is None:
+            raise ValueError(
+                f"Actuator target '{target_spec.actuator}' requires a "
+                "suspension context to resolve its physical coordinate."
+            )
+        # A held rack means fixed steering. An unsteered suspension has
+        # no rack degree of freedom, so that condition is already met.
+        if (
+            target_spec.hold
+            and target_spec.actuator == ActuatorPositionCoordinateID.RACK.value
+            and target_spec.side is None
+            and suspension.steering_actuator_coordinate() is None
+        ):
+            return None
+        coordinate = suspension.resolve_drive_coordinate(
+            target_spec.actuator,
+            target_spec.side,
+            CoordinateType.ACTUATOR_POSITION,
+        )
+        if not isinstance(coordinate, ActuatorCoordinate):
+            raise TypeError("Resolved actuator coordinate has the wrong type")
+        return coordinate.with_direction(direction)
+
+    if suspension is not None:
+        point_key = suspension.resolve_target_key(target_spec.point, target_spec.side)
+    else:
+        if target_spec.side is not None:
+            raise ValueError(
+                f"Sweep target for '{target_spec.point.name}' specifies a "
+                "'side', which requires a suspension context to resolve."
+            )
+        point_key = target_spec.point
+
+    return PointCoordinate(
+        point=point_key,
+        direction=direction,
+        scope=(
+            Scope.AXLE
+            if suspension is not None
+            and suspension.is_axle
+            and target_spec.side is None
+            else Scope.CORNER
+        ),
+    )
+
+
+def _build_1d_sweep_targets(
     spec: SweepSpec,
-    suspension: Suspension | None = None,
-) -> SweepConfig:
-    """Expand a validated sweep and resolve optional side-qualified targets."""
+    suspension: Suspension | None,
+) -> tuple[list[list[CoordinateTarget]], list[ScalarCoordinate]]:
+    """Expand a 1D paired sweep specification into target sequences and holds."""
     target_sequences = _expanded_swept_values(spec)
     if not target_sequences:
         raise ValueError("A sweep requires at least one non-held target.")
 
     dimensions: list[list[CoordinateTarget]] = []
-    held_coordinates = []
+    held_coordinates: list[ScalarCoordinate] = []
     swept_values = iter(target_sequences)
     for target_index, target_spec in enumerate(spec.targets):
         values = [] if target_spec.hold else next(swept_values)
         try:
-            if isinstance(target_spec, ElementLengthTargetSpec):
-                if suspension is None:
-                    raise ValueError(
-                        f"Element target '{target_spec.element}' requires a "
-                        "suspension context to resolve its endpoints."
-                    )
-                coordinate = suspension.resolve_drive_coordinate(
-                    target_spec.element,
-                    target_spec.side,
-                    CoordinateType.ELEMENT_LENGTH,
-                )
-                if target_spec.hold:
-                    held_coordinates.append(coordinate)
-                    continue
-                dimensions.append(
-                    [coordinate.target(value, target_spec.mode) for value in values]
-                )
-                continue
-
-            unit_vector = target_spec.direction.to_unit_vector()
-            axis = vector_to_axis(unit_vector)
-            direction: CoordinateDirection
-            if axis is not None:
-                direction = CoordinateAxis(axis)
-            else:
-                direction = CoordinateVector(Direction3(unit_vector))
-
-            if isinstance(target_spec, ActuatorPositionTargetSpec):
-                if suspension is None:
-                    raise ValueError(
-                        f"Actuator target '{target_spec.actuator}' requires a "
-                        "suspension context to resolve its physical coordinate."
-                    )
-                # A held rack means fixed steering. An unsteered suspension has
-                # no rack degree of freedom, so that condition is already met.
-                if (
-                    target_spec.hold
-                    and target_spec.actuator == ActuatorPositionCoordinateID.RACK.value
-                    and target_spec.side is None
-                    and suspension.steering_actuator_coordinate() is None
-                ):
-                    continue
-                coordinate = suspension.resolve_drive_coordinate(
-                    target_spec.actuator,
-                    target_spec.side,
-                    CoordinateType.ACTUATOR_POSITION,
-                )
-                if not isinstance(coordinate, ActuatorCoordinate):
-                    raise TypeError("Resolved actuator coordinate has the wrong type")
-                coordinate = coordinate.with_direction(direction)
-                if target_spec.hold:
-                    held_coordinates.append(coordinate)
-                    continue
-                dimensions.append(
-                    [coordinate.target(value, target_spec.mode) for value in values]
-                )
-                continue
-
-            if suspension is not None:
-                point_key = suspension.resolve_target_key(
-                    target_spec.point, target_spec.side
-                )
-            else:
-                if target_spec.side is not None:
-                    raise ValueError(
-                        f"Sweep target for '{target_spec.point.name}' specifies a "
-                        "'side', which requires a suspension context to resolve."
-                    )
-                point_key = target_spec.point
-
-            point_coordinate = PointCoordinate(
-                point=point_key,
-                direction=direction,
-                scope=(
-                    Scope.AXLE
-                    if suspension is not None
-                    and suspension.is_axle
-                    and target_spec.side is None
-                    else Scope.CORNER
-                ),
-            )
-            if target_spec.hold:
-                held_coordinates.append(point_coordinate)
-                continue
-            dimensions.append(
-                [point_coordinate.target(value, target_spec.mode) for value in values]
-            )
+            coordinate = _resolve_target_coordinate(target_spec, suspension)
         except ValueError as error:
             raise ValueError(f"Sweep target {target_index}: {error}") from error
+        if coordinate is None:
+            continue
+        if target_spec.hold:
+            held_coordinates.append(coordinate)
+            continue
+        dimensions.append(
+            [coordinate.target(value, target_spec.mode) for value in values]
+        )
+
+    return dimensions, held_coordinates
+
+
+def _build_grid_sweep_targets(
+    spec: SweepSpec,
+    suspension: Suspension | None,
+) -> tuple[list[list[CoordinateTarget]], list[ScalarCoordinate], SweepGrid]:
+    """Expand a multi-dimensional grid sweep in canonical row-major order."""
+    expanded_axes = [axis.expand_target_values(spec.steps) for axis in spec.axes]
+    shape = tuple(len(sequences[0]) for sequences in expanded_axes)
+
+    dimensions: list[list[CoordinateTarget]] = []
+    grid_axes: list[SweepGridAxis] = []
+    for axis_index, (axis_spec, axis_sequences) in enumerate(
+        zip(spec.axes, expanded_axes, strict=True)
+    ):
+        outer_repeat = math.prod(shape[:axis_index])
+        inner_repeat = math.prod(shape[axis_index + 1 :])
+        param_start = len(dimensions)
+        for target_index, (target_spec, values) in enumerate(
+            zip(axis_spec.targets, axis_sequences, strict=True)
+        ):
+            try:
+                coordinate = _resolve_target_coordinate(target_spec, suspension)
+            except ValueError as error:
+                raise ValueError(
+                    f"Sweep axis '{axis_spec.name}', target {target_index}: {error}"
+                ) from error
+            if coordinate is None:
+                continue
+            flat_targets = [
+                coordinate.target(value, target_spec.mode)
+                for _ in range(outer_repeat)
+                for value in values
+                for _ in range(inner_repeat)
+            ]
+            dimensions.append(flat_targets)
+        grid_axes.append(
+            SweepGridAxis(
+                name=axis_spec.name,
+                size=shape[axis_index],
+                parameter_indices=tuple(range(param_start, len(dimensions))),
+            )
+        )
+
+    held_coordinates: list[ScalarCoordinate] = []
+    for hold_index, hold_spec in enumerate(spec.holds):
+        try:
+            coordinate = _resolve_target_coordinate(hold_spec, suspension)
+        except ValueError as error:
+            raise ValueError(f"Sweep hold {hold_index}: {error}") from error
+        if coordinate is not None:
+            held_coordinates.append(coordinate)
+
+    return dimensions, held_coordinates, SweepGrid(axes=tuple(grid_axes))
+
+
+def build_sweep_config(
+    spec: SweepSpec,
+    suspension: Suspension | None = None,
+) -> SweepConfig:
+    """Expand a validated sweep and resolve optional side-qualified targets."""
+    grid: SweepGrid | None = None
+    if spec.axes:
+        dimensions, held_coordinates, grid = _build_grid_sweep_targets(spec, suspension)
+    else:
+        dimensions, held_coordinates = _build_1d_sweep_targets(spec, suspension)
+
     sweep_config = SweepConfig(
         dimensions,
         hold=CoordinateHold(tuple(held_coordinates)),
         suspension_hold_id=spec.analysis.virtual_steering.suspension_hold,
+        grid=grid,
     )
     if suspension is not None:
         suspension.validate_sweep_targets(

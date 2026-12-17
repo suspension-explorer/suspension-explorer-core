@@ -49,7 +49,7 @@ from kinematics.core.primitives.constants import (
 from kinematics.core.primitives.geometry import Point3
 from kinematics.core.primitives.point_ref import PointKey
 from kinematics.core.state import SuspensionState
-from kinematics.core.targeting import SweepConfig
+from kinematics.core.targeting import SweepConfig, SweepGrid
 
 # Levenberg-Marquardt: damped least squares that can deal with the system being
 # overdetermined (m > n), as may be the case with any redundant (but consistent)
@@ -676,6 +676,44 @@ def describe_worst_residual(
     return f"target '{target.coordinate.id}' ({target.coordinate.type.value})"
 
 
+def grid_root_indices(
+    grid: SweepGrid,
+    sweep_targets: Sequence[Sequence[CoordinateTarget]],
+    initial_state: SuspensionState,
+    n_swept: int,
+) -> tuple[int, ...]:
+    """Return the grid cell closest to ``initial_state`` in normalized target space.
+
+    Starting a spanning-tree grid solve near the design state avoids jumping
+    straight from the initial pose to an extreme corner of a multi-dimensional
+    sweep range.
+    """
+    if n_swept == 0 or not sweep_targets:
+        return (0,) * len(grid.shape)
+
+    initial_values = [
+        sweep_targets[0][dim].coordinate.measure(initial_state.positions)
+        for dim in range(n_swept)
+    ]
+    spans: list[float] = []
+    for dim in range(n_swept):
+        dim_values = [targets[dim].value for targets in sweep_targets]
+        span = max(dim_values) - min(dim_values)
+        spans.append(span if span > 0.0 else 1.0)
+
+    best_step = 0
+    best_distance = float("inf")
+    for step_index, targets in enumerate(sweep_targets):
+        distance = sum(
+            ((targets[dim].value - initial_values[dim]) / spans[dim]) ** 2
+            for dim in range(n_swept)
+        )
+        if distance < best_distance:
+            best_distance = distance
+            best_step = step_index
+    return grid.step_indices(best_step)
+
+
 def solve_suspension_sweep(
     initial_state: SuspensionState,
     constraints: list[Constraint],
@@ -683,14 +721,21 @@ def solve_suspension_sweep(
     derived_manager: DerivedPointsManager,
     solver_config: SolverConfig = SolverConfig(),
     *,
-    finalize_state: Callable[[dict[PointKey, Point3]], None],
+    finalize_state: Callable[[dict[PointKey, Point3]], None] | None = None,
+    finalize_step: (
+        Callable[[dict[PointKey, Point3], int, int | None], None] | None
+    ) = None,
 ) -> tuple[list[SuspensionState], list[SolverInfo]]:
     """
     Solves a series of kinematic states by sweeping through target
-    configurations using damped non-linear least squares. This function
-    performs a sweep where each step in the sweep corresponds to a set of
-    targets, solving sequentially from the initial state. All state and
-    residual buffers are reused across evaluations to minimize allocations.
+    configurations using damped non-linear least squares.
+
+    For 1D sweeps, steps are solved sequentially from step 0, seeding each step
+    from the previous solution. For structured multi-dimensional grid sweeps
+    (``sweep_config.grid is not None``), steps are solved along a spanning tree
+    rooted at the grid cell closest to ``initial_state`` so every cell is
+    warm-started from an adjacent grid neighbor; results are returned in
+    canonical row-major step order.
 
     Args:
         initial_state: The initial suspension state to start the sweep from.
@@ -698,25 +743,28 @@ def solve_suspension_sweep(
         sweep_config: Configuration for the sweep, including step count and targets.
         derived_manager: Manager to compute derived points in-place.
         solver_config: Configuration parameters for the solver.
-        finalize_state: Required finaliser invoked on every accepted state's
-            positions, after the derived-point update and before the state is
-            stored. Suspensions with post-solve closure outputs (an axle's
-            coupled wheel contact centers) pass their closure here so no state
-            can leave the solver carrying stale closure values; suspensions
-            without closure outputs pass `Suspension.apply_ground_closure`,
-            which is a no-op for them. The parameter is deliberately required:
-            a caller that skips finalization receives kinematic intermediates,
-            never complete-looking solved states.
+        finalize_state: Finalizer invoked on every accepted state's positions
+            after the derived-point update and before the state is stored.
+            Mutually exclusive with ``finalize_step``; exactly one must be
+            supplied so no state can leave the solver carrying stale closure
+            values.
+        finalize_step: Step-aware finalizer receiving
+            ``(positions, step_index, parent_step)`` so grid sweeps can thread
+            ground-closure seeds from each cell's spanning-tree parent.
 
     Returns:
-        Tuple of (solved_states, solver_stats) where:
+        Tuple of (solved_states, solver_stats) in canonical step order where:
         - solved_states: List of converged suspension states for each sweep step
         - solver_stats: List of solver diagnostics for each step
 
     Raises:
-        ValueError: If the system is underdetermined (more variables than residuals).
+        ValueError: If finalizer arguments are invalid or the system is
+            underdetermined (more variables than residuals).
         RuntimeError: If the solver fails to converge at any step.
     """
+    if (finalize_state is None) == (finalize_step is None):
+        raise ValueError("Specify exactly one of 'finalize_state' or 'finalize_step'.")
+
     # Capture path holds once at the sweep reference state, then reuse their
     # absolute values at every nonlinear solve step.
     held_targets = list(sweep_config.hold.materialize(initial_state.positions))
@@ -729,14 +777,17 @@ def solve_suspension_sweep(
         ]
         for i in range(sweep_config.n_steps)
     ]
+    if not sweep_targets:
+        return [], []
 
     # Working state reused across the sweep; mutated in-place for performance.
     working_state = initial_state.copy()
 
-    # For each step in our sweep, we will keep a copy of the solved state. This is
-    # our result dataset.
-    solution_states: list[SuspensionState] = []
-    solver_stats: list[SolverInfo] = []
+    # Pre-allocate canonical row-major output slots.
+    n_steps = len(sweep_targets)
+    solution_states: list[SuspensionState | None] = [None] * n_steps
+    solver_stats: list[SolverInfo | None] = [None] * n_steps
+    solved_free_arrays: list[np.ndarray | None] = [None] * n_steps
 
     # Create residual computer with pre-allocated buffers.
     # This single instance is reused across all solver evaluations in the sweep.
@@ -750,13 +801,36 @@ def solve_suspension_sweep(
     )
 
     # Initial guess built from the working state's free points.
-    x_0 = working_state.get_free_array()
+    initial_x_0 = working_state.get_free_array()
 
     # Both counts are fixed for the entire sweep, so pass the residual count through
     # the shared least-squares helper for LM dimension validation.
     n_residuals = residual_computer.n_residuals
 
-    for step_index, step_targets in enumerate(sweep_targets):
+    if sweep_config.grid is not None:
+        root_indices = grid_root_indices(
+            sweep_config.grid,
+            sweep_targets,
+            initial_state,
+            len(sweep_config.target_sweeps),
+        )
+        traversal = sweep_config.grid.solve_order_and_parents(root_indices)
+    else:
+        traversal = [(i, i - 1 if i > 0 else None) for i in range(n_steps)]
+
+    for step_index, parent_step in traversal:
+        step_targets = sweep_targets[step_index]
+        if parent_step is None:
+            x_0 = initial_x_0
+        else:
+            parent_x = solved_free_arrays[parent_step]
+            if parent_x is None:
+                raise RuntimeError(
+                    f"Grid solve order referenced unsolved parent step {parent_step} "
+                    f"before step {step_index}."
+                )
+            x_0 = parent_x
+
         result = solve_least_squares_problem(
             residual_function=residual_computer.compute,
             x_0=x_0,
@@ -767,9 +841,14 @@ def solve_suspension_sweep(
         )
 
         if not result.success:
+            grid_note = (
+                f" (grid indices {sweep_config.grid.step_indices(step_index)})"
+                if sweep_config.grid is not None
+                else ""
+            )
             raise RuntimeError(
-                f"Solver failed to converge for targets: {step_targets}."
-                f"\nMessage: {result.message}"
+                f"Solver failed to converge at sweep step {step_index}{grid_note} "
+                f"for targets: {step_targets}.\nMessage: {result.message}"
             )
 
         # Optimizer convergence does not prove feasibility: least squares can
@@ -780,10 +859,16 @@ def solve_suspension_sweep(
         )
         if step_max_residual > solver_config.residual_tolerance:
             worst = describe_worst_residual(result.fun, constraints, step_targets)
+            grid_note = (
+                f" (grid indices {sweep_config.grid.step_indices(step_index)})"
+                if sweep_config.grid is not None
+                else ""
+            )
             raise RuntimeError(
-                f"Solve at sweep step {step_index} did not reach an acceptable "
-                f"residual: worst residual {step_max_residual:.6g} exceeds the "
-                f"acceptance tolerance {solver_config.residual_tolerance:.6g}. "
+                f"Solve at sweep step {step_index}{grid_note} did not reach an "
+                f"acceptable residual: worst residual {step_max_residual:.6g} "
+                f"exceeds the acceptance tolerance "
+                f"{solver_config.residual_tolerance:.6g}. "
                 f"Worst residual row: {worst}. The mechanism likely cannot reach "
                 "the requested targets (kinematic lock-out / infeasible target "
                 "combination)."
@@ -801,20 +886,21 @@ def solve_suspension_sweep(
         # The tradeoff is this explicit sync requirement.
         working_state.update_from_array(result.x)
         derived_manager.update_in_place(working_state.positions)
-        finalize_state(working_state.positions)
+        if finalize_step is not None:
+            finalize_step(working_state.positions, step_index, parent_step)
+        elif finalize_state is not None:
+            finalize_state(working_state.positions)
 
-        # Store finalized state for this step.
-        solution_states.append(working_state.copy())
-
-        # Collect solver information for this step.
-        solver_info = SolverInfo(
+        # Store finalized state and solver info in canonical row-major index order.
+        solution_states[step_index] = working_state.copy()
+        solver_stats[step_index] = SolverInfo(
             converged=result.success,
             nfev=result.nfev,
             max_residual=step_max_residual,
         )
-        solver_stats.append(solver_info)
+        solved_free_arrays[step_index] = result.x.copy()
 
-        # The result becomes our local first guess for the next step.
-        x_0 = result.x
-
-    return solution_states, solver_stats
+    return (
+        [state for state in solution_states if state is not None],
+        [info for info in solver_stats if info is not None],
+    )

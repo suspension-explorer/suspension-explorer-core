@@ -37,6 +37,7 @@ from kinematics.core.schema.sweep import (
     ActuatorPositionTargetSpec,
     DirectionSpec,
     ElementLengthTargetSpec,
+    SweepAxisSpec,
     SweepSpec,
     SweepTargetSpec,
     TargetSpec,

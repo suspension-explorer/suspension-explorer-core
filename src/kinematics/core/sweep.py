@@ -52,6 +52,7 @@ from kinematics.core.sensitivity import (
 from kinematics.core.solver import (
     SolverInfo,
     convert_targets_to_absolute,
+    grid_root_indices,
     solve_suspension_sweep,
 )
 from kinematics.core.state import SuspensionState
@@ -100,6 +101,15 @@ def solve_sweep(
     derived_spec = suspension.derived_spec()
     derived_manager = DerivedPointsManager(derived_spec)
 
+    if sweep_config.grid is not None:
+        return solve_suspension_sweep(
+            initial_state=suspension.initial_state(),
+            constraints=suspension.constraints(),
+            sweep_config=sweep_config,
+            derived_manager=derived_manager,
+            finalize_step=_grid_ground_closure_finalizer(suspension),
+        )
+
     return solve_suspension_sweep(
         initial_state=suspension.initial_state(),
         constraints=suspension.constraints(),
@@ -112,7 +122,7 @@ def solve_sweep(
 def _ground_closure_finalizer(
     suspension: Suspension,
 ) -> Callable[[dict[PointKey, Any]], None]:
-    """Build the accepted-state finaliser that applies the ground closure.
+    """Build the accepted-state finalizer that applies the ground closure.
 
     The coupled wheel contact centers are pure outputs, solved once per
     accepted state inside the solver's accept path, so no state can leave the
@@ -126,6 +136,30 @@ def _ground_closure_finalizer(
         solved_seed = suspension.apply_ground_closure(positions, ground_seed)
         if solved_seed is not None:
             ground_seed = solved_seed
+
+    return finalize
+
+
+def _grid_ground_closure_finalizer(
+    suspension: Suspension,
+) -> Callable[[dict[PointKey, Any], int, int | None], None]:
+    """Build a parent-seeded ground-closure finalizer for grid sweeps.
+
+    Each solved cell records its ground-normal angle under its canonical step
+    index, and every child cell seeds its closure from its spanning-tree
+    parent so multi-root axle closure stays branch-continuous across the grid.
+    """
+    ground_seeds: dict[int, float] = {}
+
+    def finalize(
+        positions: dict[PointKey, Any],
+        step_index: int,
+        parent_step: int | None,
+    ) -> None:
+        seed = ground_seeds.get(parent_step) if parent_step is not None else None
+        solved_seed = suspension.apply_ground_closure(positions, seed)
+        if solved_seed is not None:
+            ground_seeds[step_index] = solved_seed
 
     return finalize
 
@@ -419,12 +453,42 @@ def evaluate_solved_sweep(
             f"{len(states)} states, {len(solver_stats)} solver stats."
         )
 
-    finalize = _ground_closure_finalizer(suspension)
-    finalized_states = []
-    for state in states:
-        finalized = state.copy()
-        finalize(finalized.positions)
-        finalized_states.append(finalized)
+    if sweep_config.grid is not None:
+        if len(states) != sweep_config.grid.n_steps:
+            raise ValueError(
+                f"Solved state count ({len(states)}) must match sweep grid size "
+                f"({sweep_config.grid.n_steps} for shape {sweep_config.grid.shape})."
+            )
+        initial_state = suspension.initial_state()
+        sweep_targets = [
+            convert_targets_to_absolute(
+                [sweep[i] for sweep in sweep_config.target_sweeps],
+                initial_state,
+            )
+            for i in range(sweep_config.n_steps)
+        ]
+        root_indices = grid_root_indices(
+            sweep_config.grid,
+            sweep_targets,
+            initial_state,
+            len(sweep_config.target_sweeps),
+        )
+        finalize_step = _grid_ground_closure_finalizer(suspension)
+        finalized_slots: list[SuspensionState | None] = [None] * len(states)
+        for step_index, parent_step in sweep_config.grid.solve_order_and_parents(
+            root_indices
+        ):
+            finalized = states[step_index].copy()
+            finalize_step(finalized.positions, step_index, parent_step)
+            finalized_slots[step_index] = finalized
+        finalized_states = [state for state in finalized_slots if state is not None]
+    else:
+        finalize = _ground_closure_finalizer(suspension)
+        finalized_states = []
+        for state in states:
+            finalized = state.copy()
+            finalize(finalized.positions)
+            finalized_states.append(finalized)
 
     return _evaluate_finalized_sweep(
         suspension, sweep_config, finalized_states, solver_stats
@@ -458,7 +522,14 @@ def _evaluate_finalized_sweep(
         steering_response_axes,
     )
     try:
-        diagnostics = list(diagnose_sweep(suspension, states, solver_stats).issues)
+        diagnostics = list(
+            diagnose_sweep(
+                suspension,
+                states,
+                solver_stats,
+                grid=sweep_config.grid,
+            ).issues
+        )
     except Exception as error:
         diagnostics = [
             DiagnosticIssue(
