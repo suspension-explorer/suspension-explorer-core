@@ -1,9 +1,12 @@
 """Focused tests for solution-manifold tangent computation."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from kinematics.cli.io.loaders import load_geometry
+from kinematics.cli.io.sweep_loader import load_sweep
 from kinematics.core.constraints import Constraint, FixedAxisConstraint
 from kinematics.core.coordinates import (
     ActuatorCoordinate,
@@ -21,12 +24,19 @@ from kinematics.core.primitives.geometry import Direction3, Point3, extract_arra
 from kinematics.core.sensitivity import (
     TangentField,
     combine_tangents,
+    compute_constraint_tangent_spaces,
     compute_state_tangents,
 )
+from kinematics.core.solver import convert_targets_to_absolute
 from kinematics.core.state import SuspensionState
-from kinematics.core.sweep import solve_sweep
+from kinematics.core.steering_axis import (
+    compute_steering_response_axes,
+    compute_steering_response_axes_for_states,
+)
+from kinematics.core.sweep import compute_sweep_tangents, solve_sweep
 from kinematics.core.targeting import SweepConfig
 
+DATA_DIR = Path(__file__).parent / "data"
 FD_STEP = 0.25
 
 
@@ -271,3 +281,123 @@ def test_combine_tangents_is_linear() -> None:
     combined = combine_tangents([field_a, field_b], [2.0, -1.0])
 
     np.testing.assert_allclose(combined[PointID.WHEEL_CENTER], [2.0, -2.0, 0.0])
+
+
+def test_shared_constraint_tangent_space_matches_independent_computation() -> None:
+    suspension = load_geometry(DATA_DIR / "axle_geometry_rocker.yaml")
+    sweep_config = load_sweep(DATA_DIR / "axle_rocker_sweep.yaml", suspension)
+    states, _stats = solve_sweep(suspension, sweep_config)
+
+    constraints = suspension.constraints()
+    derived_manager = DerivedPointsManager(suspension.derived_spec())
+    shared_spaces = compute_constraint_tangent_spaces(
+        states,
+        constraints,
+        derived_manager,
+    )
+
+    shared_tangents = compute_sweep_tangents(
+        suspension,
+        sweep_config,
+        states,
+        constraint_tangent_spaces=shared_spaces,
+    )
+    shared_axes = compute_steering_response_axes_for_states(
+        suspension,
+        states,
+        requested_option_id=sweep_config.suspension_hold_id,
+        constraint_tangent_spaces=shared_spaces,
+    )
+
+    initial_state = suspension.initial_state()
+    held_targets = list(sweep_config.hold.materialize(initial_state.positions))
+    for step_index, state in enumerate(states):
+        step_targets = convert_targets_to_absolute(
+            [target_sweep[step_index] for target_sweep in sweep_config.target_sweeps],
+            initial_state,
+        )
+        step_targets.extend(held_targets)
+
+        independent_fields, independent_info = compute_state_tangents(
+            state,
+            constraints,
+            derived_manager,
+            step_targets,
+            post_derived_update=suspension.apply_ground_closure,
+        )
+        shared_fields = shared_tangents.per_step[step_index]
+        shared_info = shared_tangents.solve_infos[step_index]
+
+        assert shared_info == independent_info
+        assert len(shared_fields) == len(independent_fields)
+        for shared_field, independent_field in zip(
+            shared_fields,
+            independent_fields,
+            strict=True,
+        ):
+            assert shared_field.target_index == independent_field.target_index
+            assert shared_field.rates.keys() == independent_field.rates.keys()
+            for point_id in independent_field.rates:
+                np.testing.assert_allclose(
+                    shared_field.rates[point_id],
+                    independent_field.rates[point_id],
+                    rtol=0.0,
+                    atol=1e-14,
+                )
+
+        partial_fields, partial_info = compute_state_tangents(
+            state,
+            constraints,
+            derived_manager,
+            step_targets,
+            post_derived_update=suspension.apply_ground_closure,
+            constraint_tangent_space=shared_spaces[step_index],
+            propagate_target_indices=(0,),
+        )
+        assert partial_info == independent_info
+        assert len(partial_fields) == 1
+        for point_id in independent_fields[0].rates:
+            np.testing.assert_allclose(
+                partial_fields[0].rates[point_id],
+                independent_fields[0].rates[point_id],
+                rtol=0.0,
+                atol=1e-14,
+            )
+
+        independent_axes = compute_steering_response_axes(
+            suspension,
+            state,
+            requested_option_id=sweep_config.suspension_hold_id,
+        )
+        assert len(shared_axes[step_index]) == len(independent_axes)
+        for shared_axis, independent_axis in zip(
+            shared_axes[step_index],
+            independent_axes,
+            strict=True,
+        ):
+            assert shared_axis.upright_label == independent_axis.upright_label
+            assert shared_axis.status is independent_axis.status
+            assert shared_axis.screw_axis_status is independent_axis.screw_axis_status
+            assert shared_axis.axis is not None and independent_axis.axis is not None
+            np.testing.assert_allclose(
+                shared_axis.axis.point.data,
+                independent_axis.axis.point.data,
+                rtol=0.0,
+                atol=1e-13,
+            )
+            np.testing.assert_allclose(
+                shared_axis.axis.direction.data,
+                independent_axis.axis.direction.data,
+                rtol=0.0,
+                atol=1e-13,
+            )
+            assert shared_axis.axis.pitch == pytest.approx(
+                independent_axis.axis.pitch,
+                rel=0.0,
+                abs=1e-13,
+            )
+            assert shared_axis.axis.angular_rate == pytest.approx(
+                independent_axis.axis.angular_rate,
+                rel=0.0,
+                abs=1e-13,
+            )

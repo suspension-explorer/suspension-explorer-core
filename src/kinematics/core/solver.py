@@ -516,6 +516,173 @@ class ResidualComputer:
 
         return compute_fn, point_ids
 
+    def _derived_point_jacobian(
+        self,
+        point_id: PointKey,
+        positions: dict[PointKey, Point3],
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]],
+    ) -> dict[PointKey, np.ndarray]:
+        blocks = derived_jacobians.get(point_id)
+        if blocks is None:
+            blocks = self.derived_manager.compute_point_jacobian(
+                point_id,
+                positions,
+                self.point_var_offsets.keys(),
+            )
+            derived_jacobians[point_id] = blocks
+        return blocks
+
+    def _populate_constraint_jacobian(
+        self,
+        positions: dict[PointKey, Point3],
+        jac: np.ndarray,
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]],
+    ) -> None:
+        for i, (compute_fn, point_ids) in enumerate(self.jac_plan):
+            try:
+                derivs = compute_fn(positions)
+            except ZeroDivisionError:
+                # Singularity at an exactly-satisfied constraint (e.g. point
+                # already on the line). The residual is zero so this row's
+                # contribution to J^T r is zero -- safe to leave as zeros.
+                continue
+
+            for point_index, point_id in enumerate(point_ids):
+                d_start = 3 * point_index
+                point_partial = derivs[d_start : d_start + 3]
+                direct_col = self.point_var_offsets.get(point_id)
+                if direct_col is not None:
+                    jac[i, direct_col : direct_col + 3] += point_partial
+                    continue
+                if point_id not in self.derived_manager.spec.functions:
+                    continue
+                for dependency, block in self._derived_point_jacobian(
+                    point_id,
+                    positions,
+                    derived_jacobians,
+                ).items():
+                    dependency_col = self.point_var_offsets[dependency]
+                    jac[i, dependency_col : dependency_col + 3] += point_partial @ block
+
+    def _populate_target_jacobian(
+        self,
+        positions: dict[PointKey, Point3],
+        step_targets: Sequence[CoordinateTarget],
+        jac: np.ndarray,
+        row_offset: int,
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]],
+    ) -> None:
+        for i, target in enumerate(step_targets):
+            row = row_offset + i
+            has_structural_dependency = False
+            for point_id, point_partial in target.coordinate.point_partials(positions):
+                direct_col = self.point_var_offsets.get(point_id)
+                if direct_col is not None:
+                    has_structural_dependency = True
+                    jac[row, direct_col : direct_col + 3] += point_partial
+                    continue
+                if point_id not in self.derived_manager.spec.functions:
+                    continue
+                for dependency, block in self._derived_point_jacobian(
+                    point_id,
+                    positions,
+                    derived_jacobians,
+                ).items():
+                    has_structural_dependency = True
+                    dependency_col = self.point_var_offsets[dependency]
+                    jac[row, dependency_col : dependency_col + 3] += (
+                        point_partial @ block
+                    )
+            if not has_structural_dependency:
+                raise ValueError(
+                    f"{target.coordinate.coordinate_description.capitalize()} has "
+                    "no free or "
+                    "derived point dependency and cannot define a solver row."
+                )
+
+    def compute_constraint_jacobian(
+        self,
+        state: SuspensionState,
+    ) -> tuple[np.ndarray, dict[PointKey, dict[PointKey, np.ndarray]]]:
+        """
+        Compute permanent-constraint Jacobian rows for a scratch state.
+
+        Refreshes derived points required by the permanent constraints on
+        ``state`` in-place and returns the constraint Jacobian along with the
+        per-state derived-point Jacobian cache.
+        """
+        if state.free_points_order != self.state_buffer.free_points_order:
+            raise ValueError(
+                "ResidualComputer cannot evaluate a state with a different "
+                "free-point variable ordering."
+            )
+
+        self.derived_manager.update_required_in_place(
+            state.positions,
+            self.constraint_required_points,
+        )
+        constraint_jac = np.zeros((self.n_constraints, self.n_vars), dtype=np.float64)
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]] = {}
+        self._populate_constraint_jacobian(
+            state.positions,
+            constraint_jac,
+            derived_jacobians,
+        )
+        return constraint_jac, derived_jacobians
+
+    def compute_target_jacobian(
+        self,
+        state: SuspensionState,
+        step_targets: Sequence[CoordinateTarget],
+        *,
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]] | None = None,
+        updated_points: set[PointKey] | None = None,
+    ) -> np.ndarray:
+        """
+        Compute target Jacobian rows for a scratch state without rebuilding plans.
+
+        Any derived points required by ``step_targets`` that are not yet tracked
+        in ``updated_points`` are refreshed on ``state`` in-place.
+        """
+        if state.free_points_order != self.state_buffer.free_points_order:
+            raise ValueError(
+                "ResidualComputer cannot evaluate a state with a different "
+                "free-point variable ordering."
+            )
+
+        target_points = {
+            point
+            for target in step_targets
+            for point in target.coordinate.required_points
+        }
+        if updated_points is None:
+            if target_points:
+                self.derived_manager.update_required_in_place(
+                    state.positions,
+                    target_points,
+                )
+        else:
+            missing_points = target_points - updated_points
+            if missing_points:
+                self.derived_manager.update_required_in_place(
+                    state.positions,
+                    missing_points,
+                )
+                updated_points.update(missing_points)
+
+        target_jac = np.zeros((len(step_targets), self.n_vars), dtype=np.float64)
+        active_derived_jacobians = (
+            {} if derived_jacobians is None else derived_jacobians
+        )
+        self._populate_target_jacobian(
+            state.positions,
+            step_targets,
+            target_jac,
+            row_offset=0,
+            derived_jacobians=active_derived_jacobians,
+        )
+        return target_jac
+
     def compute_jacobian(
         self,
         free_array: np.ndarray,
@@ -539,68 +706,14 @@ class ResidualComputer:
 
         positions = self.state_buffer.positions
         derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]] = {}
-
-        def derived_point_jacobian(
-            point_id: PointKey,
-        ) -> dict[PointKey, np.ndarray]:
-            blocks = derived_jacobians.get(point_id)
-            if blocks is None:
-                blocks = self.derived_manager.compute_point_jacobian(
-                    point_id,
-                    positions,
-                    self.point_var_offsets.keys(),
-                )
-                derived_jacobians[point_id] = blocks
-            return blocks
-
-        # Constraint rows.
-        for i, (compute_fn, point_ids) in enumerate(self.jac_plan):
-            try:
-                derivs = compute_fn(positions)
-            except ZeroDivisionError:
-                # Singularity at an exactly-satisfied constraint (e.g. point
-                # already on the line).  The residual is zero so this row's
-                # contribution to J^T r is zero -- safe to leave as zeros.
-                continue
-
-            for point_index, point_id in enumerate(point_ids):
-                d_start = 3 * point_index
-                point_partial = derivs[d_start : d_start + 3]
-                direct_col = self.point_var_offsets.get(point_id)
-                if direct_col is not None:
-                    jac[i, direct_col : direct_col + 3] += point_partial
-                    continue
-                if point_id not in self.derived_manager.spec.functions:
-                    continue
-                for dependency, block in derived_point_jacobian(point_id).items():
-                    dependency_col = self.point_var_offsets[dependency]
-                    jac[i, dependency_col : dependency_col + 3] += point_partial @ block
-
-        # Target rows: each scalar target supplies analytical point partials.
-        offset = self.n_constraints
-        for i, target in enumerate(step_targets):
-            row = offset + i
-            has_structural_dependency = False
-            for point_id, point_partial in target.coordinate.point_partials(positions):
-                direct_col = self.point_var_offsets.get(point_id)
-                if direct_col is not None:
-                    has_structural_dependency = True
-                    jac[row, direct_col : direct_col + 3] += point_partial
-                    continue
-                if point_id not in self.derived_manager.spec.functions:
-                    continue
-                for dependency, block in derived_point_jacobian(point_id).items():
-                    has_structural_dependency = True
-                    dependency_col = self.point_var_offsets[dependency]
-                    jac[row, dependency_col : dependency_col + 3] += (
-                        point_partial @ block
-                    )
-            if not has_structural_dependency:
-                raise ValueError(
-                    f"{target.coordinate.coordinate_description.capitalize()} has "
-                    "no free or "
-                    "derived point dependency and cannot define a solver row."
-                )
+        self._populate_constraint_jacobian(positions, jac, derived_jacobians)
+        self._populate_target_jacobian(
+            positions,
+            step_targets,
+            jac,
+            row_offset=self.n_constraints,
+            derived_jacobians=derived_jacobians,
+        )
 
         return jac.copy()
 
@@ -674,6 +787,47 @@ def describe_worst_residual(
         return f"constraint {describe_constraint(constraints[worst_index])}"
     target = step_targets[worst_index - len(constraints)]
     return f"target '{target.coordinate.id}' ({target.coordinate.type.value})"
+
+
+def _predict_initial_guess(
+    residual_computer: ResidualComputer,
+    x_prev2: np.ndarray,
+    x_prev1: np.ndarray,
+    t_prev2: np.ndarray,
+    t_prev1: np.ndarray,
+    t_curr: np.ndarray,
+    step_targets: Sequence[CoordinateTarget],
+) -> np.ndarray:
+    """
+    Predict a secant warm-start and accept it only when it lowers the residual.
+
+    Extrapolates along the previous solved step scaled by the target-space
+    step ratio. If the predicted guess fails evaluation, produces non-finite
+    residuals, or does not strictly reduce the Euclidean residual norm relative
+    to the previous solved state, falls back to ``x_prev1``.
+    """
+    dt_prev = t_prev1 - t_prev2
+    prev_norm_sq = float(np.dot(dt_prev, dt_prev))
+    if prev_norm_sq <= 0.0:
+        return x_prev1
+
+    dt_curr = t_curr - t_prev1
+    step_ratio = float(np.dot(dt_curr, dt_prev) / prev_norm_sq)
+    if not np.isfinite(step_ratio) or step_ratio == 0.0:
+        return x_prev1
+
+    x_pred = x_prev1 + (x_prev1 - x_prev2) * step_ratio
+    try:
+        r_pred = residual_computer.compute(x_pred, step_targets)
+    except (ValueError, ZeroDivisionError):
+        return x_prev1
+    if not np.all(np.isfinite(r_pred)):
+        return x_prev1
+
+    r_prev = residual_computer.compute(x_prev1, step_targets)
+    if float(np.dot(r_pred, r_pred)) < float(np.dot(r_prev, r_prev)):
+        return x_pred
+    return x_prev1
 
 
 def solve_suspension_sweep(
@@ -751,12 +905,37 @@ def solve_suspension_sweep(
 
     # Initial guess built from the working state's free points.
     x_0 = working_state.get_free_array()
+    x_prev2: np.ndarray | None = None
+    x_prev1: np.ndarray | None = None
+    t_prev2: np.ndarray | None = None
+    t_prev1: np.ndarray | None = None
 
     # Both counts are fixed for the entire sweep, so pass the residual count through
     # the shared least-squares helper for LM dimension validation.
     n_residuals = residual_computer.n_residuals
 
     for step_index, step_targets in enumerate(sweep_targets):
+        t_curr = np.fromiter(
+            (target.value for target in step_targets),
+            dtype=np.float64,
+            count=len(step_targets),
+        )
+        if (
+            x_prev2 is not None
+            and x_prev1 is not None
+            and t_prev2 is not None
+            and t_prev1 is not None
+        ):
+            x_0 = _predict_initial_guess(
+                residual_computer,
+                x_prev2,
+                x_prev1,
+                t_prev2,
+                t_prev1,
+                t_curr,
+                step_targets,
+            )
+
         result = solve_least_squares_problem(
             residual_function=residual_computer.compute,
             x_0=x_0,
@@ -815,6 +994,10 @@ def solve_suspension_sweep(
         solver_stats.append(solver_info)
 
         # The result becomes our local first guess for the next step.
+        x_prev2 = x_prev1
+        x_prev1 = result.x
+        t_prev2 = t_prev1
+        t_prev1 = t_curr
         x_0 = result.x
 
     return solution_states, solver_stats
