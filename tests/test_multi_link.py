@@ -1,5 +1,6 @@
 """Multi-link corner: solving, virtual-only steering, and axle composition."""
 
+from math import isfinite
 from pathlib import Path
 from typing import cast
 
@@ -105,9 +106,21 @@ def test_metrics_report_virtual_steering_family_only(multi_link):
     assert row["kpi_virtual"] == pytest.approx(13.0, abs=0.3)
     assert row["caster_virtual"] == pytest.approx(4.0, abs=0.3)
 
-    # Undefined plane-intersection instant centers degrade to None.
-    assert row["svic_x"] is None
-    assert row["fvic_y"] is None
+    # Velocity-derived instant centers and swing arms are finite and physically
+    # consistent at design (rearward anti-dive SVIC, finite FVIC and swing arms).
+    for key in (
+        "svic_x",
+        "svic_z",
+        "svsa_length",
+        "fvic_y",
+        "fvic_z",
+        "fvsa_length",
+    ):
+        value = row[key]
+        assert value is not None
+        assert isfinite(value)
+    assert row["svic_x"] is not None and row["svic_x"] < 0.0
+    assert row["svsa_length"] is not None and row["svsa_length"] < 0.0
 
 
 def test_metric_metadata_matches_emitted_columns(multi_link):
@@ -135,8 +148,21 @@ def test_axle_builds_mirrors_and_solves():
     assert catalog.default_option_id == "damper_length"
 
     sweep = load_sweep(TEST_DATA / "axle_steer_sweep.yaml", suspension)
-    _states, infos = solve_sweep(suspension, sweep)
+    states, infos = solve_sweep(suspension, sweep)
     assert all(info.converged for info in infos)
+
+    design_metrics = suspension.compute_state_metrics(suspension.initial_state())
+    assert design_metrics.axle["roll_center_y"] == pytest.approx(0.0, abs=1e-6)
+    rc_z = design_metrics.axle["roll_center_z"]
+    assert rc_z is not None and isfinite(rc_z)
+    left_row = design_metrics.corners[Side.LEFT]
+    right_row = design_metrics.corners[Side.RIGHT]
+    assert left_row["fvic_y"] is not None and right_row["fvic_y"] is not None
+    assert left_row["fvic_y"] == pytest.approx(-right_row["fvic_y"], rel=1e-6)
+    assert left_row["fvic_z"] == pytest.approx(right_row["fvic_z"], rel=1e-6)
+    assert left_row["svic_x"] == pytest.approx(right_row["svic_x"], rel=1e-6)
+    assert left_row["svic_z"] == pytest.approx(right_row["svic_z"], rel=1e-6)
+    assert len(states) > 0
 
 
 def test_link_mounted_pickup_is_derived_and_rides_the_link(multi_link):

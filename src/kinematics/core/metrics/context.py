@@ -79,14 +79,19 @@ class MetricContext:
         return self.design_state.get(PointID.WHEEL_CONTACT_CENTER)
 
     @cached_property
+    def _instant_centers(self) -> tuple[Point3 | None, Point3 | None]:
+        """Resolve front- and side-view instant centers together once."""
+        return self.suspension.compute_instant_centers(self.state)
+
+    @cached_property
     def side_view_ic(self) -> Point3 | None:
         """Return the side-view instant center in chassis coordinates."""
-        return self.suspension.compute_side_view_instant_center(self.state)
+        return self._instant_centers[1]
 
     @cached_property
     def front_view_ic(self) -> Point3 | None:
         """Return the front-view instant center in chassis coordinates."""
-        return self.suspension.compute_front_view_instant_center(self.state)
+        return self._instant_centers[0]
 
     @cached_property
     def wheel_center(self) -> Point3:

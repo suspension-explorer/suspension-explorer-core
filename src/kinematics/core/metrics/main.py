@@ -119,6 +119,10 @@ def compute_metrics_for_axle_state(
         axle,
         road,
         axle.design_road_plane,
+        front_view_yz={
+            side: (corner_rows[side].get("fvic_y"), corner_rows[side].get("fvic_z"))
+            for side in (Side.LEFT, Side.RIGHT)
+        },
     )
     topology_rows = axle.topology_metric_rows(state)
     axle_row.update(topology_rows.axle)

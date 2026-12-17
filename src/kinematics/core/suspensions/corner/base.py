@@ -21,6 +21,7 @@ from kinematics.core.enums import (
     SuspensionType,
 )
 from kinematics.core.metrics.main import compute_metrics_for_state
+from kinematics.core.primitives.geometry import Point3
 from kinematics.core.state import SuspensionState
 from kinematics.core.suspensions.base import Suspension
 
@@ -169,6 +170,21 @@ class CornerSuspension(Suspension):
             positions=self.initial_state().positions,
             scope=Scope.CORNER,
             side=self.side,
+        )
+
+    def compute_instant_centers(
+        self, state: SuspensionState
+    ) -> tuple[Point3 | None, Point3 | None]:
+        """Return ``(front_view_ic, side_view_ic)`` for one solved state.
+
+        Architectures whose front-view and side-view instant centers come from
+        one shared calculation (such as velocity-derived multi-link instant
+        centers) may override this hook so metric evaluation solves once per
+        state instead of twice.
+        """
+        return (
+            self.compute_front_view_instant_center(state),
+            self.compute_side_view_instant_center(state),
         )
 
     @override
