@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from math import atan2, degrees, hypot, radians, tan
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,8 @@ def append_axle_state_metrics(
     axle: AxleSuspension,
     road: RoadPlane,
     design_road: RoadPlane | None,
+    *,
+    front_view_yz: Mapping[Side, tuple[float | None, float | None]] | None = None,
 ) -> None:
     """Append axle metrics using their declared chassis or road references.
 
@@ -105,7 +108,11 @@ def append_axle_state_metrics(
         design_contact_separation,
     )
 
-    roll_center_y, roll_center_z = _roll_center(state, axle)
+    roll_center_y, roll_center_z = _roll_center(
+        state,
+        axle,
+        front_view_yz=front_view_yz,
+    )
     row["roll_center_y"] = roll_center_y
     row["roll_center_z"] = roll_center_z
 
@@ -189,6 +196,8 @@ def _ackermann_from_angles(
 def _roll_center(
     state: SuspensionState,
     axle: AxleSuspension,
+    *,
+    front_view_yz: Mapping[Side, tuple[float | None, float | None]] | None = None,
 ) -> tuple[float | None, float | None]:
     """Return the left/right contact-to-FVIC intersection in chassis YZ.
 
@@ -199,9 +208,16 @@ def _roll_center(
     lines: list[tuple[float, float, float, float]] = []
     for side in (Side.LEFT, Side.RIGHT):
         corner_state = axle.corner_state(state, side)
-        fvic = axle.corners[side].compute_front_view_instant_center(corner_state)
-        if fvic is None:
-            return None, None
+        if front_view_yz is not None and side in front_view_yz:
+            fvic_y, fvic_z = front_view_yz[side]
+            if fvic_y is None or fvic_z is None:
+                return None, None
+        else:
+            fvic = axle.corners[side].compute_front_view_instant_center(corner_state)
+            if fvic is None:
+                return None, None
+            fvic_y = float(fvic[Axis.Y])
+            fvic_z = float(fvic[Axis.Z])
         contact_center = corner_state.get(PointID.WHEEL_CONTACT_CENTER)
         contact_y = float(contact_center[Axis.Y])
         contact_z = float(contact_center[Axis.Z])
@@ -209,8 +225,8 @@ def _roll_center(
             (
                 contact_y,
                 contact_z,
-                float(fvic[Axis.Y]) - contact_y,
-                float(fvic[Axis.Z]) - contact_z,
+                fvic_y - contact_y,
+                fvic_z - contact_z,
             )
         )
 

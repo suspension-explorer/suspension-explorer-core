@@ -38,6 +38,7 @@ from kinematics.core.enums import (
     SuspensionType,
 )
 from kinematics.core.holds import CoordinateHold
+from kinematics.core.instant_center import compute_velocity_instant_centers
 from kinematics.core.points.derived.definitions import build_wheel_derived_spec
 from kinematics.core.points.derived.manager import (
     DerivedPointsManager,
@@ -210,6 +211,18 @@ class MultiLinkSuspension(CornerSuspension):
     )
     spring: CornerSpring = field(default_factory=CornerSpringNone, kw_only=True)
     damper: CornerDamper = field(default_factory=CornerDamperNone, kw_only=True)
+    _ic_constraints_cache: list[Constraint] | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _ic_derived_manager_cache: DerivedPointsManager | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         """Install a track rod or fixed toe link for wheel-heading control."""
@@ -466,28 +479,59 @@ class MultiLinkSuspension(CornerSuspension):
             {**actuation_spec.dependencies, **wheel_spec.dependencies},
         )
 
+    def _instant_center_helpers(
+        self,
+    ) -> tuple[list[Constraint], DerivedPointsManager]:
+        """Return cached immutable constraints and derived manager for IC solves."""
+        if self._ic_constraints_cache is None:
+            self._ic_constraints_cache = self.constraints()
+        if self._ic_derived_manager_cache is None:
+            self._ic_derived_manager_cache = DerivedPointsManager(self.derived_spec())
+        return self._ic_constraints_cache, self._ic_derived_manager_cache
+
+    @override
+    def compute_instant_centers(
+        self, state: SuspensionState
+    ) -> tuple[Point3 | None, Point3 | None]:
+        """Compute velocity-derived front- and side-view instant centers together.
+
+        A multi-link carrier has no plane-intersection instant axis because its
+        locating rods meet the upright at independent ball joints. Both instant
+        centers are extracted in one pass from the upright's isolated pure-bump
+        rigid-body twist at ``state``.
+        """
+        constraints, derived_manager = self._instant_center_helpers()
+        result = compute_velocity_instant_centers(
+            self,
+            state,
+            constraints=constraints,
+            derived_manager=derived_manager,
+        )
+        return result.front_view_ic, result.side_view_ic
+
     @override
     def compute_side_view_instant_center(self, state: SuspensionState) -> Point3 | None:
-        """
-        A multi-link carrier has no plane-intersection instant axis.
+        """Compute the velocity-derived side-view instant center in chassis space.
 
-        The bump motion of the carrier is a general screw, so the classical
-        side-view instant-center construction does not apply and the derived
-        swing-arm metrics are reported as undefined.
+        Derived from the upright's isolated pure-bump rigid-body twist at
+        ``state``, projected onto the chassis XZ plane at the wheel center's Y
+        station. Returns None when the pitch angular rate is near zero or the
+        pure-bump twist is unavailable.
         """
-        return None
+        return self.compute_instant_centers(state)[1]
 
     @override
     def compute_front_view_instant_center(
         self, state: SuspensionState
     ) -> Point3 | None:
-        """
-        A multi-link carrier has no plane-intersection instant axis.
+        """Compute the velocity-derived front-view instant center in chassis space.
 
-        See :meth:`compute_side_view_instant_center`; the front-view
-        construction is undefined for the same reason.
+        Derived from the upright's isolated pure-bump rigid-body twist at
+        ``state``, projected onto the chassis YZ plane at the wheel center's X
+        station. Returns None when the roll angular rate is near zero or the
+        pure-bump twist is unavailable.
         """
-        return None
+        return self.compute_instant_centers(state)[0]
 
     @override
     def elements(self) -> tuple[SuspensionElement, ...]:
