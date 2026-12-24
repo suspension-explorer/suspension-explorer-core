@@ -27,6 +27,7 @@ PUBLIC_CORE_MODULES = {
     "kinematics.core.screw_axis",
     "kinematics.core.schema.geometry",
     "kinematics.core.schema.sweep",
+    "kinematics.core.setup_solver",
     "kinematics.core.solver",
     "kinematics.core.state",
     "kinematics.core.steering_axis",

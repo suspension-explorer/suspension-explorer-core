@@ -17,67 +17,28 @@ from enum import StrEnum
 import numpy as np
 from scipy.optimize import least_squares
 
-from kinematics.core.coordinates import (
-    CoordinateAxis,
-    CoordinateTarget,
-    ElementLengthCoordinate,
-    PointCoordinate,
-    ScalarCoordinate,
-)
-from kinematics.core.enums import (
-    Axis,
-    ElementLengthCoordinateID,
-    PointID,
-    Scope,
-    ShimType,
-    TargetValueMode,
-)
+from kinematics.core.enums import Axis, PointID, ShimType
 from kinematics.core.metrics import kernels
-from kinematics.core.points.derived.manager import DerivedPointsManager
 from kinematics.core.primitives.constants import EPS_GEOMETRIC
-from kinematics.core.primitives.geometry import Direction3, Point3
 from kinematics.core.primitives.point_ref import PointKey, PointRef, Side
-from kinematics.core.schema.config import (
-    CornerConfig,
-    LengthShimConfig,
-    SuspensionConfig,
-)
-from kinematics.core.solver import (
-    ResidualComputer,
-    SolverConfig,
-    convert_targets_to_absolute,
-    describe_worst_residual,
-    solve_least_squares_problem,
-)
+from kinematics.core.schema.config import CornerConfig, LengthShimConfig
+from kinematics.core.solver import SolverConfig
 from kinematics.core.state import SuspensionState
+from kinematics.core.static_setup import solve_static_setup
 from kinematics.core.suspensions.axle import AxleSuspension
-from kinematics.core.suspensions.base import Suspension
+from kinematics.core.suspensions.build import (
+    check_shim_support,
+    mirror_corner_config,
+)
 from kinematics.core.suspensions.corner import (
     CornerSuspension,
     DoubleWishboneSuspension,
-    MacPhersonSuspension,
     MultiLinkSuspension,
-    TrailingArmSuspension,
 )
 from kinematics.core.suspensions.corner.mechanisms import (
     Actuation,
     ActuationPushrodRocker,
 )
-
-__all__ = [
-    "AxleShimSolution",
-    "CornerSetupTarget",
-    "CornerShimResult",
-    "InverseShimConfig",
-    "QuantizedAxleShimSolution",
-    "QuantizedShimSolution",
-    "ShimBounds",
-    "ShimSolution",
-    "apply_axle_setup",
-    "apply_corner_setup",
-    "solve_axle_shim_setup",
-    "solve_corner_shim_setup",
-]
 
 # Tight inner kinematic tolerances keep outer finite-difference Jacobians clean.
 _INNER_SOLVER_CONFIG = SolverConfig(
@@ -201,8 +162,10 @@ class InverseShimConfig:
         pushrod_bounds: Optional thickness bounds for ``pushrod_shim``.
         toe_bounds: Optional thickness bounds for ``toe_shim``.
         shim_increment_mm: Optional discrete shim step in millimeters. When
-            set, solved thicknesses are rounded to the nearest increment inside
-            bounds and re-evaluated with the forward static solver.
+            set, each solved thickness is rounded to the nearest increment
+            inside its bounds and the stack is re-evaluated with the forward
+            static solver. Shims are rounded independently, so when targets are
+            strongly coupled a neighboring stack can land closer overall.
     """
 
     metric_tolerance_deg: float = 1e-4
@@ -252,7 +215,7 @@ class InverseShimConfig:
 
 @dataclass(frozen=True)
 class QuantizedShimSolution:
-    """Nearest discrete shim stack and its forward-evaluated corner metrics."""
+    """Independently rounded shim stack and its forward-evaluated metrics."""
 
     increment_mm: float
     corner_config: CornerConfig
@@ -302,7 +265,7 @@ class CornerShimResult:
 
 @dataclass(frozen=True)
 class QuantizedAxleShimSolution:
-    """Nearest discrete axle shim stacks and their forward-evaluated state."""
+    """Independently rounded axle shim stacks and their evaluated state."""
 
     increment_mm: float
     left: CornerShimResult
@@ -364,69 +327,24 @@ class _CornerStaticMetrics:
         raise KeyError(f"Unknown setup metric '{metric_name}'.")
 
 
-def _mirror_point(point: Point3) -> Point3:
-    """Reflect a point through the vehicle XZ symmetry plane."""
-    x, y, z = point.data
-    return Point3([float(x), -float(y), float(z)])
-
-
-def _mirror_corner_config(config: CornerConfig) -> CornerConfig:
-    """Mirror side-dependent camber-shim face geometry for the right corner."""
-    if config.camber_shim is None:
-        return config
-    shim = config.camber_shim
-    normal = shim.shim_face_normal.data
-    mirrored_shim = shim.model_copy(
-        update={
-            "shim_face_point_a": _mirror_point(shim.shim_face_point_a),
-            "shim_face_point_b": _mirror_point(shim.shim_face_point_b),
-            "shim_face_normal": Direction3(
-                [float(normal[0]), -float(normal[1]), float(normal[2])]
-            ),
-        }
-    )
-    return config.model_copy(update={"camber_shim": mirrored_shim})
-
-
-def _validate_corner_shim_support(
-    config: SuspensionConfig,
-    cls: type[CornerSuspension],
-) -> None:
-    """Reject configured shims unsupported by the corner architecture."""
-    configured_shims = (
-        (ShimType.OUTBOARD_CAMBER, config.camber_shim),
-        (ShimType.PUSHROD, config.pushrod_shim),
-        (ShimType.TOE, config.toe_shim),
-    )
-    for shim_type, shim_config in configured_shims:
-        if shim_config is not None and shim_type not in cls.SUPPORTED_SHIMS:
-            shim_name = shim_type.value.replace("_", "-")
-            raise ValueError(
-                f"Suspension type '{cls.TYPE_KEY}' does not support {shim_name} shims."
-            )
-
-
-def _update_actuation_pushrod_shim(
+def _apply_pushrod_shim(
     actuation: Actuation,
     pushrod_shim: LengthShimConfig | None,
 ) -> Actuation:
-    """Return actuation updated with the requested pushrod length adjustment."""
-    if pushrod_shim is None:
-        if (
-            isinstance(actuation, ActuationPushrodRocker)
-            and actuation.pushrod_length_adjustment != 0.0
-        ):
-            return replace(actuation, pushrod_length_adjustment=0.0)
-        return actuation
+    """Return the actuation with its pushrod length set by ``pushrod_shim``."""
     if isinstance(actuation, ActuationPushrodRocker):
         return replace(
             actuation,
-            pushrod_length_adjustment=pushrod_shim.length_adjustment,
+            pushrod_length_adjustment=(
+                pushrod_shim.length_adjustment if pushrod_shim is not None else 0.0
+            ),
         )
-    raise ValueError(
-        "A pushrod shim requires pushrod-rocker actuation; "
-        "direct actuation has no pushrod or pullrod."
-    )
+    if pushrod_shim is not None:
+        raise ValueError(
+            "A pushrod shim requires pushrod-rocker actuation; "
+            "direct actuation has no pushrod or pullrod."
+        )
+    return actuation
 
 
 def apply_corner_setup(
@@ -446,7 +364,7 @@ def apply_corner_setup(
         A new corner suspension instance with updated shim configuration.
 
     Raises:
-        TypeError: If ``suspension`` is not a supported corner architecture.
+        TypeError: If ``suspension`` is not a corner suspension.
         ValueError: If the corner lacks configuration or does not support a
             configured shim.
     """
@@ -467,63 +385,19 @@ def apply_corner_setup(
             "toe_shim": corner_config.toe_shim,
         }
     )
-    _validate_corner_shim_support(new_config, type(suspension))
+    check_shim_support(new_config, type(suspension))
 
     hardpoints = suspension.get_hardpoints_copy()
-    if isinstance(suspension, DoubleWishboneSuspension):
-        actuation = _update_actuation_pushrod_shim(
-            suspension.actuation,
-            corner_config.pushrod_shim,
-        )
-        return DoubleWishboneSuspension(
-            name=suspension.name,
-            version=suspension.version,
-            units=suspension.units,
-            side=suspension.side,
+    if isinstance(suspension, (DoubleWishboneSuspension, MultiLinkSuspension)):
+        return replace(
+            suspension,
             hardpoints=hardpoints,
             config=new_config,
-            actuation=actuation,
-            spring=suspension.spring,
-            damper=suspension.damper,
+            actuation=_apply_pushrod_shim(
+                suspension.actuation, corner_config.pushrod_shim
+            ),
         )
-    if isinstance(suspension, MultiLinkSuspension):
-        actuation = _update_actuation_pushrod_shim(
-            suspension.actuation,
-            corner_config.pushrod_shim,
-        )
-        return MultiLinkSuspension(
-            name=suspension.name,
-            version=suspension.version,
-            units=suspension.units,
-            side=suspension.side,
-            hardpoints=hardpoints,
-            config=new_config,
-            actuation=actuation,
-            spring=suspension.spring,
-            damper=suspension.damper,
-        )
-    if isinstance(suspension, MacPhersonSuspension):
-        return MacPhersonSuspension(
-            name=suspension.name,
-            version=suspension.version,
-            units=suspension.units,
-            side=suspension.side,
-            hardpoints=hardpoints,
-            config=new_config,
-        )
-    if isinstance(suspension, TrailingArmSuspension):
-        return TrailingArmSuspension(
-            name=suspension.name,
-            version=suspension.version,
-            units=suspension.units,
-            side=suspension.side,
-            hardpoints=hardpoints,
-            config=new_config,
-            spring_type=suspension.spring_type,
-        )
-    raise TypeError(
-        f"Unsupported corner suspension architecture: {type(suspension).__name__}."
-    )
+    return replace(suspension, hardpoints=hardpoints, config=new_config)
 
 
 def apply_axle_setup(
@@ -551,21 +425,14 @@ def apply_axle_setup(
             f"apply_axle_setup expects an AxleSuspension; got {type(axle).__name__}."
         )
     resolved_right = (
-        _mirror_corner_config(left_config) if right_config is None else right_config
+        mirror_corner_config(left_config) if right_config is None else right_config
     )
     left_corner = apply_corner_setup(axle.corners[Side.LEFT], left_config)
     right_corner = apply_corner_setup(axle.corners[Side.RIGHT], resolved_right)
-    return AxleSuspension(
-        type_key=axle.type_key,
-        name=axle.name,
-        version=axle.version,
-        units=axle.units,
-        side=axle.side,
-        hardpoints={},
+    return replace(
+        axle,
         config=left_corner.config,
         corners={Side.LEFT: left_corner, Side.RIGHT: right_corner},
-        anti_roll=axle.anti_roll,
-        heave_link=axle.heave_link,
     )
 
 
@@ -653,8 +520,10 @@ def _validate_corner_target_and_build_vars(
                 f"{prefix}Suspension type '{corner.reported_type_key().value}' "
                 "does not support pushrod shims."
             )
-        actuation = getattr(corner, "actuation", None)
-        if not isinstance(actuation, ActuationPushrodRocker):
+        if not (
+            isinstance(corner, (DoubleWishboneSuspension, MultiLinkSuspension))
+            and isinstance(corner.actuation, ActuationPushrodRocker)
+        ):
             raise ValueError(
                 f"{prefix}Solving for wheel_travel_mm with a pushrod shim requires "
                 "pushrod-rocker actuation."
@@ -729,7 +598,8 @@ def _build_corner_config_from_values(
     for variable, raw_value in zip(variables, values, strict=True):
         thickness = 0.0 if raw_value == 0.0 else float(raw_value)
         if variable.axis is _ShimAxis.CAMBER:
-            assert camber_shim is not None
+            if camber_shim is None:
+                raise ValueError("A camber target requires a camber_shim.")
             camber_shim = camber_shim.model_copy(update={"setup_thickness": thickness})
         elif variable.axis is _ShimAxis.PUSHROD:
             pushrod_shim = LengthShimConfig(
@@ -746,119 +616,6 @@ def _build_corner_config_from_values(
         camber_shim=camber_shim,
         pushrod_shim=pushrod_shim,
         toe_shim=toe_shim,
-    )
-
-
-def _has_active_length_setup(suspension: Suspension) -> bool:
-    """Return whether any corner carries a non-zero pushrod or toe shim delta."""
-    corners: Sequence[Suspension] = (
-        tuple(suspension.corners.values())
-        if isinstance(suspension, AxleSuspension)
-        else (suspension,)
-    )
-    return any(
-        shim is not None and shim.length_adjustment != 0.0
-        for corner in corners
-        if corner.config is not None
-        for shim in (corner.config.pushrod_shim, corner.config.toe_shim)
-    )
-
-
-def _static_setup_targets(suspension: Suspension) -> list[CoordinateTarget]:
-    """Build static setup boundary targets matching analysis._static_setup_sweep."""
-    coordinates: list[ScalarCoordinate] = list(suspension.drive_coordinates())
-    damper_coords = [
-        coordinate
-        for coordinate in coordinates
-        if isinstance(coordinate, ElementLengthCoordinate)
-        and coordinate.id == ElementLengthCoordinateID.DAMPER.value
-    ]
-
-    if isinstance(suspension, AxleSuspension):
-        damper_sides = {coordinate.side for coordinate in damper_coords}
-        for side in (Side.LEFT, Side.RIGHT):
-            if side in damper_sides:
-                continue
-            coordinates.append(
-                PointCoordinate(
-                    point=PointRef(side, PointID.WHEEL_CENTER),
-                    direction=CoordinateAxis(Axis.Z),
-                    scope=Scope.CORNER,
-                    side=side,
-                )
-            )
-    elif not damper_coords:
-        coordinates.append(
-            PointCoordinate(
-                point=PointID.WHEEL_CENTER,
-                direction=CoordinateAxis(Axis.Z),
-                scope=Scope.CORNER,
-                side=suspension.side,
-            )
-        )
-
-    return [
-        coordinate.target(0.0, TargetValueMode.RELATIVE) for coordinate in coordinates
-    ]
-
-
-def _solve_static_setup_state(
-    suspension: Suspension,
-    *,
-    seed_state: SuspensionState | None = None,
-    solver_config: SolverConfig = _INNER_SOLVER_CONFIG,
-) -> SuspensionState:
-    """Solve one static setup state with optional warm-starting."""
-    initial_state = suspension.initial_state()
-    if not _has_active_length_setup(suspension):
-        return initial_state.copy()
-
-    step_targets = convert_targets_to_absolute(
-        _static_setup_targets(suspension),
-        initial_state,
-    )
-    constraints = suspension.constraints()
-    derived_manager = DerivedPointsManager(suspension.derived_spec())
-    working_state = initial_state.copy()
-    residual_computer = ResidualComputer(
-        constraints=constraints,
-        derived_manager=derived_manager,
-        state_buffer=working_state,
-        n_target_variables=len(step_targets),
-    )
-
-    candidate_seeds: list[np.ndarray] = []
-    if (
-        seed_state is not None
-        and seed_state.free_points_order == working_state.free_points_order
-    ):
-        candidate_seeds.append(seed_state.get_free_array())
-    candidate_seeds.append(initial_state.get_free_array())
-
-    last_error = ""
-    for x_0 in candidate_seeds:
-        result = solve_least_squares_problem(
-            residual_function=residual_computer.compute,
-            x_0=x_0,
-            args=(step_targets,),
-            solver_config=solver_config,
-            n_residuals=residual_computer.n_residuals,
-            jacobian_function=residual_computer.compute_jacobian,
-        )
-        max_residual = float(np.max(np.abs(result.fun))) if len(result.fun) > 0 else 0.0
-        if result.success and max_residual <= solver_config.residual_tolerance:
-            working_state.update_from_array(result.x)
-            derived_manager.update_in_place(working_state.positions)
-            suspension.apply_ground_closure(working_state.positions)
-            return working_state
-        worst = describe_worst_residual(result.fun, constraints, step_targets)
-        last_error = (
-            f"max_residual={max_residual:.6g} (worst: {worst}), "
-            f"message={result.message}"
-        )
-
-    raise RuntimeError(
-        f"Static setup forward kinematic solve failed to converge: {last_error}."
     )
 
 
@@ -907,6 +664,21 @@ def _quantize_value(value: float, increment_mm: float, bounds: ShimBounds) -> fl
             candidate if candidate >= bounds.min_thickness else bounds.max_thickness
         )
     return 0.0 if rounded == 0.0 else float(rounded)
+
+
+def _quantize_vector(
+    x_star: np.ndarray,
+    variables: Sequence[_ActiveVariable],
+    increment_mm: float,
+) -> np.ndarray:
+    """Round every active variable in ``x_star`` to the nearest increment."""
+    return np.array(
+        [
+            _quantize_value(float(x_star[index]), increment_mm, var.bounds)
+            for index, var in enumerate(variables)
+        ],
+        dtype=np.float64,
+    )
 
 
 def _compute_sensitivity_matrix(
@@ -1181,9 +953,8 @@ def solve_corner_shim_setup(
         candidate_config = _build_corner_config_from_values(base_config, variables, x)
         try:
             candidate_susp = apply_corner_setup(suspension, candidate_config)
-            state = _solve_static_setup_state(
-                candidate_susp,
-                seed_state=warm_seed[0],
+            state = solve_static_setup(
+                candidate_susp, seed=warm_seed[0], solver_config=_INNER_SOLVER_CONFIG
             )
         except (RuntimeError, ValueError) as error:
             raise RuntimeError(
@@ -1243,13 +1014,7 @@ def solve_corner_shim_setup(
     quantized: QuantizedShimSolution | None = None
     if config.shim_increment_mm is not None:
         increment = config.shim_increment_mm
-        x_quant = np.array(
-            [
-                _quantize_value(float(x_star[index]), increment, var.bounds)
-                for index, var in enumerate(variables)
-            ],
-            dtype=np.float64,
-        )
+        x_quant = _quantize_vector(x_star, variables, increment)
         q_config, q_state, q_metrics = evaluate(x_quant)
         q_camber, q_pushrod, q_toe = _corner_shim_thicknesses(q_config)
         quantized = QuantizedShimSolution(
@@ -1314,21 +1079,6 @@ def _flatten_axle_metrics(
         for metric_name in _ALL_METRICS:
             flat[f"{prefix}.{metric_name}"] = side_metrics.value_for(metric_name)
     return flat
-
-
-def _quantize_vector(
-    x_star: np.ndarray,
-    variables: Sequence[_ActiveVariable],
-    increment_mm: float,
-) -> np.ndarray:
-    """Round every active variable in ``x_star`` to the nearest increment."""
-    return np.array(
-        [
-            _quantize_value(float(x_star[index]), increment_mm, var.bounds)
-            for index, var in enumerate(variables)
-        ],
-        dtype=np.float64,
-    )
 
 
 def solve_axle_shim_setup(
@@ -1423,9 +1173,8 @@ def solve_axle_shim_setup(
         )
         try:
             candidate_axle = apply_axle_setup(axle, left_cfg, right_cfg)
-            state = _solve_static_setup_state(
-                candidate_axle,
-                seed_state=warm_seed[0],
+            state = solve_static_setup(
+                candidate_axle, seed=warm_seed[0], solver_config=_INNER_SOLVER_CONFIG
             )
         except (RuntimeError, ValueError) as error:
             raise RuntimeError(

@@ -477,6 +477,33 @@ metric metadata, per-frame solver information, applicable corner and axle
 metrics, renderer-neutral element paths, reference conditions, and diagnostics.
 The CLI is a thin adapter around this core API for YAML input and file output.
 
+### Solve setup shims
+
+`solve_corner_shim_setup()` finds the shim thicknesses that reach a requested
+static alignment, holding the rack and installed damper length:
+
+```python
+from kinematics.core.setup_solver import (
+    CornerSetupTarget,
+    InverseShimConfig,
+    solve_corner_shim_setup,
+)
+
+solution = solve_corner_shim_setup(
+    corner,
+    CornerSetupTarget(camber_deg=-2.5, toe_deg=0.1),
+    InverseShimConfig(shim_increment_mm=0.5),
+)
+print(solution.converged, solution.camber_shim_thickness_mm, solution.quantized)
+```
+
+Camber is set by the camber shim, toe by the toe shim, and wheel travel by the
+pushrod shim; all requested targets are solved together. A camber target needs an
+authored `camber_shim`, and a wheel-travel target needs pushrod-rocker actuation
+with an installed damper. With `shim_increment_mm`, `quantized` holds the result
+with each shim rounded independently to that increment. Use
+`solve_axle_shim_setup()` for a complete axle.
+
 ### Steering-response axes
 
 A steering-response axis is calculated from unit positive rack motion at the

@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `solve_corner_shim_setup()` and `solve_axle_shim_setup()`, which find the
+  camber, pushrod, and toe shim thicknesses that give requested static camber,
+  toe, and wheel travel. They support thickness bounds and rounding to a shim
+  increment, and report the sensitivity of each metric to each shim.
+- Added `apply_corner_setup()` and `apply_axle_setup()` to install a setup on an
+  already built suspension.
+
 ## [0.10.0] - 2026-10-04
 
 ### Added

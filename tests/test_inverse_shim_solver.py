@@ -30,6 +30,7 @@ from kinematics.core.setup_solver import (
     solve_axle_shim_setup,
     solve_corner_shim_setup,
 )
+from kinematics.core.static_setup import solve_static_setup
 from kinematics.core.suspensions.axle import AxleSuspension
 from kinematics.core.suspensions.corner import (
     CornerSuspension,
@@ -86,9 +87,7 @@ def _forward_corner_metrics(
     wheel_travel_mm = pose.positions["wheel_center"][2] - design_wc_z
 
     # Reconstruct state from initial_pose via solve to compute exact catalog metrics.
-    from kinematics.core.analysis import _static_setup_state
-
-    state = _static_setup_state(shimmed)
+    state = solve_static_setup(shimmed)
     metrics = shimmed.compute_state_metrics(state)
     camber = metrics["camber"]
     toe = metrics["toe_angle"]
@@ -102,10 +101,8 @@ def _forward_axle_metrics(
     right_config: CornerConfig | None = None,
 ) -> dict[Side, tuple[float, float, float]]:
     """Apply axle shims and measure static (camber, toe, wheel_travel) per side."""
-    from kinematics.core.analysis import _static_setup_state
-
     shimmed = apply_axle_setup(design, left_config, right_config)
-    state = _static_setup_state(shimmed)
+    state = solve_static_setup(shimmed)
     rows = shimmed.compute_state_metrics(state)
     result: dict[Side, tuple[float, float, float]] = {}
     for side in (Side.LEFT, Side.RIGHT):
@@ -971,9 +968,26 @@ def test_max_nfev_exhaustion_reports_not_converged() -> None:
     assert sol.max_residual > 1e-4
 
 
-def test_setup_solver_declares_public_all() -> None:
-    from kinematics.core import setup_solver
+def test_static_setup_seed_changes_only_the_first_guess() -> None:
+    design = _load_corner("corner_strut_rocker_geometry.yaml")
 
-    for name in setup_solver.__all__:
-        assert hasattr(setup_solver, name)
-    assert np.isfinite(1.0)
+    def shimmed(thickness: float) -> CornerSuspension:
+        return apply_corner_setup(
+            design,
+            CornerConfig(
+                pushrod_shim=LengthShimConfig(
+                    design_thickness=0.0, setup_thickness=thickness
+                )
+            ),
+        )
+
+    seed = solve_static_setup(shimmed(3.0))
+    unusable_seed = seed.copy()
+    unusable_seed.update_from_array(np.full_like(seed.get_free_array(), 1e6))
+
+    expected = solve_static_setup(shimmed(4.0))
+    for candidate in (seed, unusable_seed):
+        solved = solve_static_setup(shimmed(4.0), seed=candidate)
+        np.testing.assert_allclose(
+            solved.get_free_array(), expected.get_free_array(), atol=1e-5
+        )
