@@ -47,9 +47,14 @@ from kinematics.core.presentation import (
     wheel_dimensions,
     wheel_references,
 )
+from kinematics.core.primitives.constants import SOLVE_ACCEPT_RESIDUAL
 from kinematics.core.primitives.point_ref import PointRef, Side, point_key_name
 from kinematics.core.screw_axis import ScrewAxisStatus
-from kinematics.core.solver import SolverInfo, SweepStepFailure
+from kinematics.core.solver import (
+    SolverInfo,
+    SweepStepFailure,
+    convert_targets_to_absolute,
+)
 from kinematics.core.state import SuspensionState
 from kinematics.core.steering_axis import (
     SteeringResponseAxisResult,
@@ -452,16 +457,76 @@ def _analyzed_steering_response_axis(
     )
 
 
+# Absolute tolerance, in the target's own unit, for matching a setup target.
+_SETUP_TARGET_TOLERANCE = 1e-9
+
+
+def _matching_setup_frame(
+    suspension: Suspension,
+    sweep_config: SweepConfig,
+    hold_config: SweepConfig,
+    frames: Sequence[AnalyzedFrame],
+) -> AnalyzedFrame | None:
+    """Return an accepted sweep frame already solved at the setup targets."""
+    initial_state = suspension.initial_state()
+    dimensions = [dimension for dimension in sweep_config.target_sweeps if dimension]
+    setup_targets = convert_targets_to_absolute(
+        [dimension[0] for dimension in hold_config.target_sweeps],
+        initial_state,
+    )
+    for frame in frames:
+        if (
+            not frame.solver.converged
+            or frame.solver.max_residual > SOLVE_ACCEPT_RESIDUAL
+        ):
+            continue
+        frame_targets = convert_targets_to_absolute(
+            [dimension[frame.index] for dimension in dimensions],
+            initial_state,
+        )
+        if all(
+            frame_target.coordinate.coordinate_identity
+            == setup_target.coordinate.coordinate_identity
+            and abs(frame_target.value - setup_target.value) <= _SETUP_TARGET_TOLERANCE
+            for frame_target, setup_target in zip(
+                frame_targets, setup_targets, strict=True
+            )
+        ):
+            return frame
+    return None
+
+
 def _setup_reference(
     suspension: Suspension,
     sweep_config: SweepConfig,
     assembly: SuspensionAssembly,
+    frames: Sequence[AnalyzedFrame] = (),
 ) -> tuple[ReferenceCondition | None, DiagnosticIssue | None]:
-    """Solve the nominal setup pose without making it a hard dependency."""
+    """Reuse or solve the nominal setup pose without making it a hard dependency.
+
+    A frame in ``frames`` solved at the setup targets is reused; otherwise the
+    setup pose is solved separately.
+    """
     hold_config = _hold_sweep_config(sweep_config)
     if hold_config is None:
         return None, None
     try:
+        matched_frame = _matching_setup_frame(
+            suspension, sweep_config, hold_config, frames
+        )
+        if matched_frame is not None:
+            return (
+                ReferenceCondition(
+                    label="Setup",
+                    positions=dict(matched_frame.positions),
+                    metrics=OrderedDict(matched_frame.metrics),
+                    corner_metrics={
+                        side: OrderedDict(row)
+                        for side, row in matched_frame.corner_metrics.items()
+                    },
+                ),
+                None,
+            )
         states, _solver_stats = solve_sweep(suspension, hold_config)
         if not states:
             return None, None
@@ -666,6 +731,8 @@ def analyze_evaluated_sweep(
         suspension,
         sweep_config,
         assembly,
+        # Frames without derivative columns cannot stand in for a full setup row.
+        frames=frames if evaluated.metrics.derivative_error is None else (),
     )
     if setup is not None:
         references["setup"] = setup

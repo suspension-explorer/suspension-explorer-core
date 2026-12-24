@@ -66,10 +66,12 @@ from kinematics.core.screw_axis import (
     compute_screw_axis,
 )
 from kinematics.core.sensitivity import (
+    StateConstraintTangentSpace,
     TangentField,
     TangentSolveInfo,
     compute_state_tangents,
 )
+from kinematics.core.solver import ResidualComputer
 from kinematics.core.state import SuspensionState
 from kinematics.core.steering_response import (
     SteeringResponseDefinition,
@@ -147,12 +149,15 @@ def compute_steering_response_tangent(
     derived_manager: DerivedPointsManager | None = None,
     definition: SteeringResponseDefinition | None = None,
     requested_option_id: str | None = None,
+    constraint_tangent_space: StateConstraintTangentSpace | None = None,
+    residual_computer: ResidualComputer | None = None,
 ) -> SteeringResponseTangent:
     """Return the isolated unit-rack tangent at one solved state.
 
-    Optional prebuilt constraints and derived manager let sweep orchestration
-    reuse immutable topology work across frames.  Failures are returned as
-    local diagnostic results so one bad configuration does not abort a sweep.
+    Optional prebuilt constraints, derived manager, residual computer, and
+    permanent-constraint tangent space let sweep orchestration reuse immutable
+    topology and constraint-nullspace work across frames. Failures are returned
+    as local diagnostic results so one bad configuration does not abort a sweep.
     """
     steering_actuator = suspension.steering_actuator_coordinate()
     if steering_actuator is None:
@@ -179,12 +184,18 @@ def compute_steering_response_tangent(
         )
 
     active_constraints = (
-        suspension.constraints() if constraints is None else constraints
+        constraint_tangent_space.computer.constraints
+        if constraints is None and constraint_tangent_space is not None
+        else (suspension.constraints() if constraints is None else constraints)
     )
     active_derived_manager = (
-        DerivedPointsManager(suspension.derived_spec())
-        if derived_manager is None
-        else derived_manager
+        constraint_tangent_space.computer.derived_manager
+        if derived_manager is None and constraint_tangent_space is not None
+        else (
+            DerivedPointsManager(suspension.derived_spec())
+            if derived_manager is None
+            else derived_manager
+        )
     )
     try:
         tangents, solve_info = compute_state_tangents(
@@ -193,6 +204,9 @@ def compute_steering_response_tangent(
             active_derived_manager,
             response_targets.targets,
             post_derived_update=suspension.apply_ground_closure,
+            constraint_tangent_space=constraint_tangent_space,
+            residual_computer=residual_computer,
+            propagate_target_indices=(0,),
         )
     except Exception as error:
         return SteeringResponseTangent(
@@ -206,7 +220,7 @@ def compute_steering_response_tangent(
             ),
         )
 
-    if len(tangents) != len(response_targets.targets):
+    if len(tangents) not in (1, len(response_targets.targets)):
         return SteeringResponseTangent(
             targets=response_targets,
             tangent=None,
@@ -312,12 +326,19 @@ def compute_steering_response_axes(
     derived_manager: DerivedPointsManager | None = None,
     definition: SteeringResponseDefinition | None = None,
     requested_option_id: str | None = None,
+    constraint_tangent_space: StateConstraintTangentSpace | None = None,
+    residual_computer: ResidualComputer | None = None,
+    uprights: tuple[UprightElement, ...] | None = None,
 ) -> tuple[SteeringResponseAxisResult, ...]:
     """Return one isolated steering-response axis result per upright."""
-    uprights = tuple(
-        element
-        for element in suspension.assembly().elements
-        if isinstance(element, UprightElement)
+    active_uprights = (
+        tuple(
+            element
+            for element in suspension.assembly().elements
+            if isinstance(element, UprightElement)
+        )
+        if uprights is None
+        else uprights
     )
     response = compute_steering_response_tangent(
         suspension,
@@ -326,6 +347,8 @@ def compute_steering_response_axes(
         derived_manager=derived_manager,
         definition=definition,
         requested_option_id=requested_option_id,
+        constraint_tangent_space=constraint_tangent_space,
+        residual_computer=residual_computer,
     )
     if response.status is SteeringResponseStatus.NO_STEERING_ACTUATOR:
         return ()
@@ -338,7 +361,7 @@ def compute_steering_response_axes(
                 status=response.status,
                 message=message,
             )
-            for upright in uprights
+            for upright in active_uprights
         )
 
     tangent = response.tangent
@@ -352,7 +375,7 @@ def compute_steering_response_axes(
                 point_keys=upright.point_keys,
             ),
         )
-        for upright in uprights
+        for upright in active_uprights
     )
 
 
@@ -361,11 +384,50 @@ def compute_steering_response_axes_for_states(
     states: Sequence[SuspensionState],
     *,
     requested_option_id: str | None = None,
+    constraint_tangent_spaces: Sequence[StateConstraintTangentSpace] | None = None,
 ) -> tuple[tuple[SteeringResponseAxisResult, ...], ...]:
     """Calculate aligned per-frame response axes with shared topology helpers."""
+    if constraint_tangent_spaces is not None and len(constraint_tangent_spaces) != len(
+        states
+    ):
+        raise ValueError(
+            "Constraint-tangent-space and state counts must match: "
+            f"{len(constraint_tangent_spaces)} spaces, {len(states)} states."
+        )
+    if not states:
+        return ()
+    if suspension.steering_actuator_coordinate() is None:
+        return tuple(() for _ in states)
+
+    definition = suspension.resolve_suspension_hold(requested_option_id)
+    uprights = tuple(
+        element
+        for element in suspension.assembly().elements
+        if isinstance(element, UprightElement)
+    )
+    if constraint_tangent_spaces is not None:
+        first_computer = constraint_tangent_spaces[0].computer
+        return tuple(
+            compute_steering_response_axes(
+                suspension,
+                state,
+                constraints=first_computer.constraints,
+                derived_manager=first_computer.derived_manager,
+                definition=definition,
+                constraint_tangent_space=space,
+                uprights=uprights,
+            )
+            for state, space in zip(states, constraint_tangent_spaces, strict=True)
+        )
+
     constraints = suspension.constraints()
     derived_manager = DerivedPointsManager(suspension.derived_spec())
-    definition = suspension.resolve_suspension_hold(requested_option_id)
+    residual_computer = ResidualComputer(
+        constraints=constraints,
+        derived_manager=derived_manager,
+        state_buffer=states[0].copy(),
+        n_target_variables=0,
+    )
     return tuple(
         compute_steering_response_axes(
             suspension,
@@ -373,6 +435,8 @@ def compute_steering_response_axes_for_states(
             constraints=constraints,
             derived_manager=derived_manager,
             definition=definition,
+            residual_computer=residual_computer,
+            uprights=uprights,
         )
         for state in states
     )

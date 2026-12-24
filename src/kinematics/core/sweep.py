@@ -45,8 +45,10 @@ from kinematics.core.points.derived.manager import DerivedPointsManager
 from kinematics.core.primitives.point_ref import PointKey
 from kinematics.core.screw_axis import ScrewAxisStatus
 from kinematics.core.sensitivity import (
+    StateConstraintTangentSpace,
     TangentField,
     TangentSolveInfo,
+    compute_constraint_tangent_spaces,
     compute_state_tangents,
 )
 from kinematics.core.solver import (
@@ -260,18 +262,42 @@ def compute_sweep_tangents(
     suspension: Suspension,
     sweep_config: SweepConfig,
     states: list[SuspensionState],
+    *,
+    constraint_tangent_spaces: Sequence[StateConstraintTangentSpace] | None = None,
 ) -> SweepTangents:
     """
     Compute solution-manifold tangents for every solved sweep state.
     """
-    derived_manager = DerivedPointsManager(suspension.derived_spec())
-    constraints = suspension.constraints()
+    if constraint_tangent_spaces is not None and len(constraint_tangent_spaces) != len(
+        states
+    ):
+        raise ValueError(
+            "Constraint-tangent-space and state counts must match: "
+            f"{len(constraint_tangent_spaces)} spaces, {len(states)} states."
+        )
+
+    if constraint_tangent_spaces:
+        first_computer = constraint_tangent_spaces[0].computer
+        constraints = first_computer.constraints
+        derived_manager = first_computer.derived_manager
+        spaces: Sequence[StateConstraintTangentSpace] = constraint_tangent_spaces
+    else:
+        derived_manager = DerivedPointsManager(suspension.derived_spec())
+        constraints = suspension.constraints()
+        spaces = compute_constraint_tangent_spaces(
+            states,
+            constraints,
+            derived_manager,
+        )
+
     initial_state = suspension.initial_state()
     held_targets = list(sweep_config.hold.materialize(initial_state.positions))
     tangents_per_step: list[list[TangentField]] = []
     solve_infos: list[TangentSolveInfo] = []
 
-    for step_index, state in enumerate(states):
+    for step_index, (state, constraint_space) in enumerate(
+        zip(states, spaces, strict=True)
+    ):
         step_targets = convert_targets_to_absolute(
             [target_sweep[step_index] for target_sweep in sweep_config.target_sweeps],
             initial_state,
@@ -283,11 +309,36 @@ def compute_sweep_tangents(
             derived_manager,
             step_targets,
             post_derived_update=suspension.apply_ground_closure,
+            constraint_tangent_space=constraint_space,
         )
         tangents_per_step.append(fields)
         solve_infos.append(solve_info)
 
     return SweepTangents(per_step=tangents_per_step, solve_infos=solve_infos)
+
+
+def _shared_constraint_tangent_spaces(
+    suspension: Suspension,
+    states: Sequence[SuspensionState],
+) -> list[StateConstraintTangentSpace] | None:
+    """Compute per-state permanent-constraint null spaces once for sweep consumers.
+
+    Returns None on failure. Sweep tangents and steering axes then each compute
+    their own space, so either can fail and report its own diagnostic without
+    aborting the other.
+    """
+    if not states:
+        return []
+    try:
+        constraints = suspension.constraints()
+        derived_manager = DerivedPointsManager(suspension.derived_spec())
+        return compute_constraint_tangent_spaces(
+            states,
+            constraints,
+            derived_manager,
+        )
+    except Exception:
+        return None
 
 
 def compute_sweep_metrics(
@@ -301,12 +352,19 @@ def compute_sweep_metrics(
     if suspension.config is None:
         return SweepMetricsResult(rows=[OrderedDict() for _ in states])
 
+    constraint_spaces = _shared_constraint_tangent_spaces(suspension, states)
     tangents, derivative_error = _compute_sweep_tangents_safely(
         suspension,
         sweep_config,
         states,
+        constraint_tangent_spaces=constraint_spaces,
     )
-    steering_response_axes = _compute_steering_axes(suspension, sweep_config, states)
+    steering_response_axes = _compute_steering_axes(
+        suspension,
+        sweep_config,
+        states,
+        constraint_tangent_spaces=constraint_spaces,
+    )
     return _compute_sweep_metrics_from_tangents(
         suspension,
         states,
@@ -320,12 +378,15 @@ def _compute_steering_axes(
     suspension: Suspension,
     sweep_config: SweepConfig,
     states: list[SuspensionState],
+    *,
+    constraint_tangent_spaces: Sequence[StateConstraintTangentSpace] | None = None,
 ) -> tuple[tuple[SteeringResponseAxisResult, ...], ...]:
     """Compute topology-isolated response axes independently of sweep tangents."""
     return compute_steering_response_axes_for_states(
         suspension,
         states,
         requested_option_id=sweep_config.suspension_hold_id,
+        constraint_tangent_spaces=constraint_tangent_spaces,
     )
 
 
@@ -333,10 +394,20 @@ def _compute_sweep_tangents_safely(
     suspension: Suspension,
     sweep_config: SweepConfig,
     states: list[SuspensionState],
+    *,
+    constraint_tangent_spaces: Sequence[StateConstraintTangentSpace] | None = None,
 ) -> tuple[SweepTangents | None, str | None]:
     """Compute one shared tangent bundle, degrading advisory outputs on failure."""
     try:
-        return compute_sweep_tangents(suspension, sweep_config, states), None
+        return (
+            compute_sweep_tangents(
+                suspension,
+                sweep_config,
+                states,
+                constraint_tangent_spaces=constraint_tangent_spaces,
+            ),
+            None,
+        )
     except Exception as error:
         return None, f"{type(error).__name__}: {error}"
 
@@ -584,13 +655,20 @@ def _evaluate_finalized_sweep(
     copy-and-finalize pass in :func:`evaluate_solved_sweep`. ``steps`` gives the
     sweep step index of each state; it skips the grid cells in ``failures``.
     """
+    constraint_spaces = _shared_constraint_tangent_spaces(suspension, states)
     solved_config = _select_steps(sweep_config, steps) if failures else sweep_config
     tangents, derivative_error = _compute_sweep_tangents_safely(
         suspension,
         solved_config,
         states,
+        constraint_tangent_spaces=constraint_spaces,
     )
-    steering_response_axes = _compute_steering_axes(suspension, sweep_config, states)
+    steering_response_axes = _compute_steering_axes(
+        suspension,
+        sweep_config,
+        states,
+        constraint_tangent_spaces=constraint_spaces,
+    )
     metrics = _compute_sweep_metrics_from_tangents(
         suspension,
         states,
