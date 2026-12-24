@@ -84,6 +84,7 @@ class MultiLinkSuspension(CornerSuspension):
     """Multi-link locating geometry with composed corner mechanisms."""
 
     TYPE_KEY: ClassVar[SuspensionType] = SuspensionType.MULTI_LINK
+    HAS_GEOMETRIC_INSTANT_CENTERS: ClassVar[bool] = False
     REQUIRED_POINTS: ClassVar[frozenset[PointID]] = frozenset(
         {
             PointID.UPPER_FRONT_LINK_INBOARD,

@@ -43,6 +43,7 @@ class DiagnosticCategory(StrEnum):
     JUMP = "jump"
     DERIVATIVES = "derivatives"
     STEERING_AXIS = "steering_axis"
+    INSTANT_CENTERS = "instant_centers"
     DIAGNOSTICS = "diagnostics"
     REFERENCE = "reference"
     CHIRALITY = "chirality"

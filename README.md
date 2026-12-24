@@ -42,7 +42,7 @@ tool.
 | Wheel-heading control     | Translating steering rack or fixed toe link                                               | Select `steering.type: rack` or `steering.type: none`; front/rear position does not select steering automatically. |
 | Double-wishbone actuation | Direct or pushrod-rocker, mounted to either wishbone or the upright                      | Direct actuation cannot be combined with a torsion bar.                                                            |
 | Double-wishbone springs   | None, coilover, or torsion bar                                                            | A torsion bar requires pushrod-rocker actuation.                                                                   |
-| Multi-link corners        | Four independent locating rods plus track rod or toe link; actuation on the upright or a direct spring on a lower link's centerline | No physical kingpin exists; steering geometry reports through the virtual (screw-axis) metric family only.        |
+| Multi-link corners        | Four independent locating rods plus track rod or toe link; actuation on the upright or a direct spring on a lower link's centerline | No physical kingpin exists; steering geometry and instant centers report through the motion-derived `_virtual` and `_motion` metrics only. |
 | Axle mechanisms           | U-bar or T-bar anti-roll mechanism and rocker-to-rocker heave link                        | These mechanisms require a double-wishbone axle with pushrod-rocker actuation.                                     |
 | Setup changes             | Pushrod/pullrod ride-height shims, toe shims, and outboard double-wishbone camber shims    | Pushrod shims require pushrod-rocker actuation; explicit asymmetric axles require corresponding side-local setup.  |
 | Outputs                   | Solved point positions, solver statistics, diagnostics, metrics, in either CSV or Parquet | Plotting and animation require the optional visualization dependencies.                                            |
@@ -613,6 +613,36 @@ between frames.
 Internally, physical pivots and the motion fit each establish the same
 source-agnostic `SteeringAxis` representation. One common geometry path then
 computes its road intersection, caster, KPI, offset, scrub radius, and trail.
+
+### Motion-derived instant centers
+
+Instant centers, swing arms, anti percentages, and the roll center are reported
+in two versions that share the same formulas and sign conventions:
+
+| Version | Example keys | Source of the instant centers |
+| --- | --- | --- |
+| Geometric | `svic_x`, `anti_dive`, `roll_center_z` | Wishbone or strut planes, or the trailing-arm pivot axis |
+| Motion | `svic_x_motion`, `anti_dive_motion`, `roll_center_z_motion` | Motion of the solved upright in bump |
+
+For the motion version, each wheel center in turn moves along chassis Z while the
+other wheel center's height and the rack stay fixed. The upright's resulting
+rigid-body motion gives the centers, so they include the effect of the track rod
+or toe link. The two versions agree when the geometric construction describes the
+real motion: always for a trailing arm on a fixed pivot, and for a double wishbone
+or strut when the line of the track rod meets the geometric instant axis.
+Otherwise the track rod turns the upright about its steering axis in bump, and the
+versions differ.
+
+Both versions place the side-view center in the chassis XZ plane through the wheel
+center, and the front-view center in the chassis YZ plane through it. The anti
+percentages run a straight line from the wheel contact center or wheel center to
+that side-view center. They therefore ignore the lateral offset between the
+contact center and the wheel center.
+
+A multi-link upright has no geometric instant centers, so only the motion version
+is reported. Motion values are `None` when the upright does not rotate in that
+view, or when the bump motion cannot be determined. The second case also produces
+a diagnostic.
 
 ## Solver design
 

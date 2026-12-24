@@ -22,9 +22,20 @@ All notable changes to this project will be documented in this file.
 - Added `grid_<axis>_index` columns and grid shape metadata to CSV and Parquet
   exports of grid sweeps, and `SweepAnalysis.grid` and
   `AnalyzedFrame.grid_indices` to the analysis API.
+- Added motion-derived instant centers, swing arms, anti percentages, and roll
+  center for every suspension type, including multi-link. Each key matches its
+  geometric counterpart with a `_motion` suffix, such as `svic_x_motion` and
+  `anti_dive_motion`. They follow the solved upright in bump with steering held,
+  so they include the effect of the track rod or toe link.
 
 ### Breaking changes
 
+- Multi-link results no longer contain the geometric instant-center, swing-arm,
+  anti, and roll-center columns, which were always empty. Use the `_motion`
+  columns.
+- Labels of the geometric instant-center, swing-arm, anti, and roll-center
+  metrics now end in ", Geometric". Their keys and values are unchanged, but
+  their columns now sit together ahead of `wheel_travel`.
 - `Suspension.topology_diagnostics()` now also takes the sweep step index of each
   state, and `EvaluatedSweep` requires `steps`.
 

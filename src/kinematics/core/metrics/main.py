@@ -20,8 +20,11 @@ from typing import TYPE_CHECKING, cast, overload
 from kinematics.core.enums import PointID
 from kinematics.core.metrics.axle_metrics import append_axle_state_metrics
 from kinematics.core.metrics.catalog import (
+    MetricDefinition,
+    geometric_instant_center_metric_keys,
     get_default_corner_derivative_metrics,
     get_default_corner_metrics,
+    get_motion_instant_center_metrics,
     get_virtual_steering_metrics,
     physical_steering_metric_keys,
 )
@@ -37,6 +40,10 @@ from kinematics.core.state import SuspensionState
 
 if TYPE_CHECKING:
     from kinematics.core.coordinates import ActuatorCoordinate
+    from kinematics.core.instant_centers import (
+        InstantCenters,
+        MotionInstantCenterResult,
+    )
     from kinematics.core.steering_axis import SteeringResponseAxisResult
     from kinematics.core.suspensions.axle import AxleSuspension
     from kinematics.core.suspensions.base import Suspension
@@ -77,6 +84,7 @@ def compute_metrics_for_axle_state(
     config: SuspensionConfig,
     tangents: Sequence[TangentField] | None = None,
     steering_response_axes: Sequence[SteeringResponseAxisResult] | None = None,
+    motion_instant_centers: Mapping[Side, MotionInstantCenterResult] | None = None,
 ) -> AxleMetricRows:
     """Compute corner and axle metrics against one axle-local road plane.
 
@@ -93,6 +101,12 @@ def compute_metrics_for_axle_state(
         state.get(PointRef(Side.RIGHT, PointID.WHEEL_CONTACT_CENTER)),
     )
     steering_axes_by_side = _steering_axes_by_side(steering_response_axes)
+    motion_centers = {
+        side: None
+        if motion_instant_centers is None
+        else motion_instant_centers[side].centers
+        for side in (Side.LEFT, Side.RIGHT)
+    }
     for side in (Side.LEFT, Side.RIGHT):
         corner = axle.corners[side]
         corner_state = axle.corner_state(state, side)
@@ -110,6 +124,7 @@ def compute_metrics_for_axle_state(
             else None,
             road=road,
             steering_response_axis=steering_axes_by_side.get(side),
+            motion_instant_centers=motion_centers[side],
         )
         corner_rows[side] = side_row
 
@@ -119,6 +134,7 @@ def compute_metrics_for_axle_state(
         axle,
         road,
         axle.design_road_plane,
+        motion_centers,
     )
     topology_rows = axle.topology_metric_rows(state)
     axle_row.update(topology_rows.axle)
@@ -219,6 +235,7 @@ def compute_metrics_for_state(
     *,
     road: RoadPlane | None = None,
     steering_response_axis: SteeringResponseAxisResult | None = None,
+    motion_instant_centers: InstantCenters | None = None,
 ) -> MetricRow:
     """
     Compute all corner-level metrics for a single solved state.
@@ -241,6 +258,9 @@ def compute_metrics_for_state(
         steering_response_axis: Optional isolated steering-response result.
             A valid result supplies the additive virtual steering metrics;
             an invalid or unavailable result leaves those values undefined.
+        motion_instant_centers: Optional motion-derived instant centers. They
+            supply the additive ``*_motion`` metrics, which are otherwise
+            undefined.
 
     Returns:
         An ordered mapping of metric column names to values. Values are
@@ -263,16 +283,6 @@ def compute_metrics_for_state(
         road=road,
     )
 
-    catalog = get_default_corner_metrics()
-    virtual_catalog = (
-        get_virtual_steering_metrics()
-        if suspension.steering_actuator_coordinate() is not None
-        else ()
-    )
-    virtual_by_physical_key = {
-        metric.column_name.removesuffix("_virtual"): metric
-        for metric in virtual_catalog
-    }
     virtual_ctx = (
         None
         if virtual_axis is None
@@ -284,22 +294,47 @@ def compute_metrics_for_state(
             steering_axis=virtual_axis,
         )
     )
-    # An architecture without a physical steering axis omits the physical
-    # steering columns entirely; its steering geometry reports only through
-    # the motion-derived ``*_virtual`` family.
-    omitted_physical_keys = (
-        physical_steering_metric_keys()
-        if suspension.steering_axis_points() is None
-        else frozenset()
+    motion_ctx = (
+        None
+        if motion_instant_centers is None
+        else MetricContext(
+            state=state,
+            suspension=suspension,
+            config=config,
+            road=ctx.road,
+            motion_instant_centers=motion_instant_centers,
+        )
     )
+    # Each motion-derived metric is reported beside its geometric counterpart.
+    counterparts: dict[str, tuple[MetricDefinition, MetricContext | None]] = {
+        metric.column_name.removesuffix("_motion"): (metric, motion_ctx)
+        for metric in get_motion_instant_center_metrics()
+    }
+    if suspension.steering_actuator_coordinate() is not None:
+        counterparts.update(
+            {
+                metric.column_name.removesuffix("_virtual"): (metric, virtual_ctx)
+                for metric in get_virtual_steering_metrics()
+            }
+        )
+    # An architecture without a physical steering axis or geometric instant
+    # centers omits those columns and reports only the motion-derived family.
+    omitted_keys: frozenset[str] = frozenset()
+    if suspension.steering_axis_points() is None:
+        omitted_keys |= physical_steering_metric_keys()
+    if not suspension.HAS_GEOMETRIC_INSTANT_CENTERS:
+        omitted_keys |= geometric_instant_center_metric_keys()
     row: MetricRow = OrderedDict()
-    for metric in catalog:
-        if metric.column_name not in omitted_physical_keys:
+    for metric in get_default_corner_metrics():
+        if metric.column_name not in omitted_keys:
             row[metric.column_name] = metric.compute(ctx)
-        virtual_metric = virtual_by_physical_key.get(metric.column_name)
-        if virtual_metric is not None:
-            row[virtual_metric.column_name] = (
-                None if virtual_ctx is None else virtual_metric.compute(virtual_ctx)
+        counterpart = counterparts.get(metric.column_name)
+        if counterpart is not None:
+            motion_metric, counterpart_ctx = counterpart
+            row[motion_metric.column_name] = (
+                None
+                if counterpart_ctx is None
+                else motion_metric.compute(counterpart_ctx)
             )
     row.update(suspension.topology_metric_values(state))
     if tangents:
