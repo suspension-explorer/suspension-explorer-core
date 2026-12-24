@@ -304,3 +304,103 @@ def test_scalar_units_must_be_supported_metric_units() -> None:
             name="coordinate_x",
             unit=cast("MetricUnit", "  "),
         )
+
+
+def test_evaluate_derivative_metrics_caches_dual_seeding_and_matches_uncached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import kinematics.core.primitives.dual as dual_module
+
+    state, tangent_a = _state_and_tangent()
+    tangent_b = TangentField(
+        target_index=1,
+        target=PointCoordinate(
+            PointID.AXLE_OUTBOARD, CoordinateAxis(Axis.X), Scope.CORNER
+        ).target(0.0, TargetValueMode.ABSOLUTE),
+        rates={
+            PointID.AXLE_INBOARD: np.array([0.25, -0.5, 0.0]),
+            PointID.AXLE_OUTBOARD: np.array([1.0, 0.25, 0.0]),
+        },
+    )
+    tangents = [tangent_a, tangent_b]
+    definitions = [
+        DerivativeMetricDefinition(
+            response=PointDistanceResponse(
+                PointID.AXLE_INBOARD,
+                PointID.AXLE_OUTBOARD,
+                name="point_distance",
+                unit=MetricUnit.MM,
+            ),
+            driver=PointCoordinateResponse.from_chassis_axis(
+                PointID.AXLE_INBOARD,
+                Axis.X,
+                name="inboard_x",
+                unit=MetricUnit.MM,
+            ),
+        ),
+        DerivativeMetricDefinition(
+            response=PointCoordinateResponse.from_chassis_axis(
+                PointID.AXLE_INBOARD,
+                Axis.Y,
+                name="inboard_y",
+                unit=MetricUnit.MM,
+            ),
+            driver=PointCoordinateResponse.from_chassis_axis(
+                PointID.AXLE_INBOARD,
+                Axis.X,
+                name="inboard_x",
+                unit=MetricUnit.MM,
+            ),
+        ),
+        DerivativeMetricDefinition(
+            response=PointCoordinateResponse.from_chassis_axis(
+                PointID.AXLE_OUTBOARD,
+                Axis.Y,
+                name="outboard_y",
+                unit=MetricUnit.MM,
+            ),
+            driver=PointCoordinateResponse.from_chassis_axis(
+                PointID.AXLE_OUTBOARD,
+                Axis.X,
+                name="outboard_x",
+                unit=MetricUnit.MM,
+            ),
+        ),
+        DerivativeMetricDefinition(
+            response=PointDisplacementMagnitudeResponse.from_reference(
+                PointID.AXLE_INBOARD,
+                Point3([0.0, 0.0, 0.0]),
+                name="inboard_disp",
+                unit=MetricUnit.MM,
+            ),
+            driver=PointCoordinateResponse.from_chassis_axis(
+                PointID.AXLE_INBOARD,
+                Axis.X,
+                name="inboard_x",
+                unit=MetricUnit.MM,
+            ),
+        ),
+    ]
+
+    expected = {}
+    for definition in definitions:
+        selected = definition.select_tangent(state, tangents)
+        assert selected is not None
+        expected[definition.column_name] = definition.evaluate(state, selected)
+
+    original_seed = dual_module.seed_positions_with_tangent
+    seed_calls = 0
+
+    def counted_seed(*args, **kwargs):
+        nonlocal seed_calls
+        seed_calls += 1
+        return original_seed(*args, **kwargs)
+
+    monkeypatch.setattr(dual_module, "seed_positions_with_tangent", counted_seed)
+
+    row = evaluate_derivative_metrics(definitions, state, tangents)
+
+    assert seed_calls == len(tangents)
+    assert list(row) == list(expected)
+    for key, expected_value in expected.items():
+        assert row[key] == pytest.approx(expected_value, rel=0.0, abs=1e-15)

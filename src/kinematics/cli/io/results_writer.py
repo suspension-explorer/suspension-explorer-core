@@ -13,6 +13,7 @@ import hashlib
 import json
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -39,6 +40,8 @@ class MetadataKey(Enum):
     GEOMETRY_HASH = "geometry_hash"
     SWEEP_HASH = "sweep_hash"
     COLUMN_UNITS = "column_units"
+    GRID_AXES = "grid_axes"
+    GRID_SHAPE = "grid_shape"
 
 
 class SupportedFormat(Enum):
@@ -78,18 +81,20 @@ class SolutionFrame:
     A single frame of solution data.
 
     Attributes:
-        positions: Dictionary mapping point IDs to (x, y, z) coordinates.
+        positions: Mapping of point IDs to (x, y, z) coordinates, or to None
+            for a grid cell without a solution.
         solver_info: Solver diagnostic information.
         metrics: Ordered metric column names to values. Values may be None
             for undefined geometry (e.g. parallel links).
     """
 
-    positions: dict[str, tuple[float, float, float]]
+    positions: Mapping[str, tuple[float, float, float] | None]
     solver_info: SolverInfo
-    metrics: dict[str, float | None] = field(default_factory=dict)
+    metrics: Mapping[str, float | None] = field(default_factory=dict)
     metric_specs: dict[str, MetricSpec] = field(default_factory=dict)
     target_coordinates: dict[str, float] = field(default_factory=dict)
     target_coordinate_units: dict[str, str] = field(default_factory=dict)
+    grid_indices: dict[str, int] = field(default_factory=dict)
 
 
 class BaseResultsWriter(ABC):
@@ -150,6 +155,8 @@ class BaseResultsWriter(ABC):
         row: dict[str, Any] = {
             StandardColumn.STEP_INDEX.value: int(frame_index),
         }
+        for column_name, axis_index in frame.grid_indices.items():
+            row[column_name] = int(axis_index)
         row[StandardColumn.SOLVER_CONVERGED.value] = frame.solver_info.converged
         row[StandardColumn.SOLVER_MAX_RESIDUAL.value] = frame.solver_info.max_residual
         row[StandardColumn.SOLVER_NFEV.value] = frame.solver_info.nfev
@@ -169,11 +176,11 @@ class BaseResultsWriter(ABC):
                 self._record_column_unit(metric_name, spec.unit.symbol)
 
         # Flatten position data into separate x/y/z columns.
-        for point_id, (x, y, z) in frame.positions.items():
-            row[f"{point_id}_x"] = float(x)
-            row[f"{point_id}_y"] = float(y)
-            row[f"{point_id}_z"] = float(z)
-            for axis in ("x", "y", "z"):
+        for point_id, position in frame.positions.items():
+            for axis_index, axis in enumerate(("x", "y", "z")):
+                row[f"{point_id}_{axis}"] = (
+                    None if position is None else float(position[axis_index])
+                )
                 self._record_column_unit(f"{point_id}_{axis}", "mm")
 
         self.frames.append(row)

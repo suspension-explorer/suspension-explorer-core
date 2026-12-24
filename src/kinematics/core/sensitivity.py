@@ -239,12 +239,96 @@ class _ConstraintTangentSpace:
         return int(self.basis.shape[1])
 
 
+@dataclass(frozen=True)
+class StateConstraintTangentSpace:
+    """Precomputed permanent-constraint Jacobian and null space at one state."""
+
+    scratch_state: SuspensionState
+    computer: ResidualComputer
+    constraint_jacobian: np.ndarray
+    constraint_space: _ConstraintTangentSpace
+    derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]]
+    updated_points: set[PointKey]
+
+
+def compute_constraint_tangent_space(
+    state: SuspensionState,
+    constraints: list[Constraint],
+    derived_manager: DerivedPointsManager,
+    *,
+    residual_computer: ResidualComputer | None = None,
+) -> StateConstraintTangentSpace:
+    """Compute the permanent-constraint Jacobian and null space for one state.
+
+    When ``residual_computer`` is provided with a matching free-point ordering,
+    its prebuilt constraint Jacobian plans are reused without rebuilding them.
+    """
+    scratch = state.copy()
+    if (
+        residual_computer is not None
+        and residual_computer.state_buffer.free_points_order
+        == scratch.free_points_order
+    ):
+        computer = residual_computer
+    else:
+        computer = ResidualComputer(
+            constraints=constraints,
+            derived_manager=derived_manager,
+            state_buffer=scratch,
+            n_target_variables=0,
+        )
+    constraint_jacobian, derived_jacobians = computer.compute_constraint_jacobian(
+        scratch
+    )
+    constraint_space = _constraint_tangent_space(
+        constraint_jacobian,
+        computer.n_vars,
+    )
+    return StateConstraintTangentSpace(
+        scratch_state=scratch,
+        computer=computer,
+        constraint_jacobian=constraint_jacobian,
+        constraint_space=constraint_space,
+        derived_jacobians=derived_jacobians,
+        updated_points=set(computer.constraint_required_points),
+    )
+
+
+def compute_constraint_tangent_spaces(
+    states: Sequence[SuspensionState],
+    constraints: list[Constraint],
+    derived_manager: DerivedPointsManager,
+) -> list[StateConstraintTangentSpace]:
+    """Compute permanent-constraint tangent spaces across states reusing one plan."""
+    if not states:
+        return []
+    computer = ResidualComputer(
+        constraints=constraints,
+        derived_manager=derived_manager,
+        state_buffer=states[0].copy(),
+        n_target_variables=0,
+    )
+    return [
+        compute_constraint_tangent_space(
+            state,
+            constraints,
+            derived_manager,
+            residual_computer=computer,
+        )
+        for state in states
+    ]
+
+
 def compute_state_tangents(
     state: SuspensionState,
     constraints: list[Constraint],
     derived_manager: DerivedPointsManager,
     step_targets: Sequence[CoordinateTarget],
     post_derived_update: Callable[[dict], float | None] | None = None,
+    *,
+    constraint_tangent_space: StateConstraintTangentSpace | None = None,
+    residual_computer: ResidualComputer | None = None,
+    propagate_target_indices: Sequence[int] | None = None,
 ) -> tuple[list[TangentField], TangentSolveInfo]:
     """Compute one tangent field per target and report solve health.
 
@@ -253,26 +337,25 @@ def compute_state_tangents(
     closure outputs (the coupled wheel contact centers) carry their implicit
     derivatives into the tangent field instead of the zero seed.
     """
-    # ResidualComputer mutates its state buffer, so use a scratch state.
-    scratch = state.copy()
-    computer = ResidualComputer(
-        constraints=constraints,
-        derived_manager=derived_manager,
-        state_buffer=scratch,
-        n_target_variables=len(step_targets),
+    if constraint_tangent_space is None:
+        constraint_tangent_space = compute_constraint_tangent_space(
+            state,
+            constraints,
+            derived_manager,
+            residual_computer=residual_computer,
+        )
+    scratch = constraint_tangent_space.scratch_state
+    computer = constraint_tangent_space.computer
+    constraint_jacobian = constraint_tangent_space.constraint_jacobian
+    constraint_space = constraint_tangent_space.constraint_space
+    target_jacobian = computer.compute_target_jacobian(
+        scratch,
+        step_targets,
+        derived_jacobians=constraint_tangent_space.derived_jacobians,
+        updated_points=constraint_tangent_space.updated_points,
     )
-    free_array = scratch.get_free_array()
-    jacobian = computer.compute_jacobian(free_array, list(step_targets))
-    constraint_jacobian = jacobian[: computer.n_constraints]
-    target_jacobian = jacobian[
-        computer.n_constraints : computer.n_constraints + len(step_targets)
-    ]
 
     n_targets = len(step_targets)
-    constraint_space = _constraint_tangent_space(
-        constraint_jacobian,
-        computer.n_vars,
-    )
     restricted_targets = target_jacobian @ constraint_space.basis
     normalised_targets, row_scales = _normalise_rows(restricted_targets)
     target_right_hand_sides = np.eye(n_targets, dtype=np.float64)
@@ -335,8 +418,14 @@ def compute_state_tangents(
         responses=responses,
     )
 
+    target_indices = (
+        range(n_targets)
+        if propagate_target_indices is None
+        else propagate_target_indices
+    )
     fields: list[TangentField] = []
-    for target_index, target in enumerate(step_targets):
+    for target_index in target_indices:
+        target = step_targets[target_index]
         free_rates: dict[PointKey, np.ndarray] = {}
         for point_id, offset in computer.point_var_offsets.items():
             free_rates[point_id] = tangent_arrays[

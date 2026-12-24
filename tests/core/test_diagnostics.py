@@ -28,7 +28,7 @@ def _state(x: float) -> SuspensionState:
 def _suspension():
     return SimpleNamespace(
         free_points=lambda: (PointID.WHEEL_CENTER,),
-        topology_diagnostics=lambda _states: [],
+        topology_diagnostics=lambda _states, _steps: [],
     )
 
 

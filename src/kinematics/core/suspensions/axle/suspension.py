@@ -478,13 +478,14 @@ class AxleSuspension(Suspension):
     def topology_diagnostics(
         self,
         states: list[SuspensionState],
+        steps: Sequence[int],
     ) -> list[DiagnosticIssue]:
         """Return corner-owned diagnostics followed by shared axle checks."""
         issues: list[DiagnosticIssue] = []
         for side in (Side.LEFT, Side.RIGHT):
             corner_states = [self.corner_state(state, side) for state in states]
-            issues.extend(self.corners[side].topology_diagnostics(corner_states))
-        issues.extend(self.anti_roll.topology_diagnostics(self, states))
+            issues.extend(self.corners[side].topology_diagnostics(corner_states, steps))
+        issues.extend(self.anti_roll.topology_diagnostics(self, states, steps))
         return issues
 
     @override

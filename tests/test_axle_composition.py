@@ -169,6 +169,7 @@ class TrailingArmCorner(CornerSuspension):
     def topology_diagnostics(
         self,
         states: list[SuspensionState],
+        steps: Sequence[int],
     ) -> list[DiagnosticIssue]:
         return [
             DiagnosticIssue(
@@ -316,7 +317,7 @@ def test_stub_axle_solves_and_reports_metrics_through_role_hooks():
     assert final.axle["rack_displacement"] is None
 
     # Corner-owned diagnostics survive axle composition.
-    diagnostics = axle.topology_diagnostics(states)
+    diagnostics = axle.topology_diagnostics(states, range(len(states)))
     stub_issues = [
         issue for issue in diagnostics if issue.message == STUB_DIAGNOSTIC_MESSAGE
     ]

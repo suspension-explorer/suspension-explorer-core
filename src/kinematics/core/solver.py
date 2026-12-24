@@ -6,8 +6,9 @@ satisfying geometric constraints and position targets using Levenberg-
 Marquardt.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -49,7 +50,7 @@ from kinematics.core.primitives.constants import (
 from kinematics.core.primitives.geometry import Point3
 from kinematics.core.primitives.point_ref import PointKey
 from kinematics.core.state import SuspensionState
-from kinematics.core.targeting import SweepConfig
+from kinematics.core.targeting import SweepConfig, SweepGrid
 
 # Levenberg-Marquardt: damped least squares that can deal with the system being
 # overdetermined (m > n), as may be the case with any redundant (but consistent)
@@ -516,6 +517,173 @@ class ResidualComputer:
 
         return compute_fn, point_ids
 
+    def _derived_point_jacobian(
+        self,
+        point_id: PointKey,
+        positions: dict[PointKey, Point3],
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]],
+    ) -> dict[PointKey, np.ndarray]:
+        blocks = derived_jacobians.get(point_id)
+        if blocks is None:
+            blocks = self.derived_manager.compute_point_jacobian(
+                point_id,
+                positions,
+                self.point_var_offsets.keys(),
+            )
+            derived_jacobians[point_id] = blocks
+        return blocks
+
+    def _populate_constraint_jacobian(
+        self,
+        positions: dict[PointKey, Point3],
+        jac: np.ndarray,
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]],
+    ) -> None:
+        for i, (compute_fn, point_ids) in enumerate(self.jac_plan):
+            try:
+                derivs = compute_fn(positions)
+            except ZeroDivisionError:
+                # Singularity at an exactly-satisfied constraint (e.g. point
+                # already on the line). The residual is zero so this row's
+                # contribution to J^T r is zero -- safe to leave as zeros.
+                continue
+
+            for point_index, point_id in enumerate(point_ids):
+                d_start = 3 * point_index
+                point_partial = derivs[d_start : d_start + 3]
+                direct_col = self.point_var_offsets.get(point_id)
+                if direct_col is not None:
+                    jac[i, direct_col : direct_col + 3] += point_partial
+                    continue
+                if point_id not in self.derived_manager.spec.functions:
+                    continue
+                for dependency, block in self._derived_point_jacobian(
+                    point_id,
+                    positions,
+                    derived_jacobians,
+                ).items():
+                    dependency_col = self.point_var_offsets[dependency]
+                    jac[i, dependency_col : dependency_col + 3] += point_partial @ block
+
+    def _populate_target_jacobian(
+        self,
+        positions: dict[PointKey, Point3],
+        step_targets: Sequence[CoordinateTarget],
+        jac: np.ndarray,
+        row_offset: int,
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]],
+    ) -> None:
+        for i, target in enumerate(step_targets):
+            row = row_offset + i
+            has_structural_dependency = False
+            for point_id, point_partial in target.coordinate.point_partials(positions):
+                direct_col = self.point_var_offsets.get(point_id)
+                if direct_col is not None:
+                    has_structural_dependency = True
+                    jac[row, direct_col : direct_col + 3] += point_partial
+                    continue
+                if point_id not in self.derived_manager.spec.functions:
+                    continue
+                for dependency, block in self._derived_point_jacobian(
+                    point_id,
+                    positions,
+                    derived_jacobians,
+                ).items():
+                    has_structural_dependency = True
+                    dependency_col = self.point_var_offsets[dependency]
+                    jac[row, dependency_col : dependency_col + 3] += (
+                        point_partial @ block
+                    )
+            if not has_structural_dependency:
+                raise ValueError(
+                    f"{target.coordinate.coordinate_description.capitalize()} has "
+                    "no free or "
+                    "derived point dependency and cannot define a solver row."
+                )
+
+    def compute_constraint_jacobian(
+        self,
+        state: SuspensionState,
+    ) -> tuple[np.ndarray, dict[PointKey, dict[PointKey, np.ndarray]]]:
+        """
+        Compute permanent-constraint Jacobian rows for a scratch state.
+
+        Refreshes derived points required by the permanent constraints on
+        ``state`` in-place and returns the constraint Jacobian along with the
+        per-state derived-point Jacobian cache.
+        """
+        if state.free_points_order != self.state_buffer.free_points_order:
+            raise ValueError(
+                "ResidualComputer cannot evaluate a state with a different "
+                "free-point variable ordering."
+            )
+
+        self.derived_manager.update_required_in_place(
+            state.positions,
+            self.constraint_required_points,
+        )
+        constraint_jac = np.zeros((self.n_constraints, self.n_vars), dtype=np.float64)
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]] = {}
+        self._populate_constraint_jacobian(
+            state.positions,
+            constraint_jac,
+            derived_jacobians,
+        )
+        return constraint_jac, derived_jacobians
+
+    def compute_target_jacobian(
+        self,
+        state: SuspensionState,
+        step_targets: Sequence[CoordinateTarget],
+        *,
+        derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]] | None = None,
+        updated_points: set[PointKey] | None = None,
+    ) -> np.ndarray:
+        """
+        Compute target Jacobian rows for a scratch state without rebuilding plans.
+
+        Any derived points required by ``step_targets`` that are not yet tracked
+        in ``updated_points`` are refreshed on ``state`` in-place.
+        """
+        if state.free_points_order != self.state_buffer.free_points_order:
+            raise ValueError(
+                "ResidualComputer cannot evaluate a state with a different "
+                "free-point variable ordering."
+            )
+
+        target_points = {
+            point
+            for target in step_targets
+            for point in target.coordinate.required_points
+        }
+        if updated_points is None:
+            if target_points:
+                self.derived_manager.update_required_in_place(
+                    state.positions,
+                    target_points,
+                )
+        else:
+            missing_points = target_points - updated_points
+            if missing_points:
+                self.derived_manager.update_required_in_place(
+                    state.positions,
+                    missing_points,
+                )
+                updated_points.update(missing_points)
+
+        target_jac = np.zeros((len(step_targets), self.n_vars), dtype=np.float64)
+        active_derived_jacobians = (
+            {} if derived_jacobians is None else derived_jacobians
+        )
+        self._populate_target_jacobian(
+            state.positions,
+            step_targets,
+            target_jac,
+            row_offset=0,
+            derived_jacobians=active_derived_jacobians,
+        )
+        return target_jac
+
     def compute_jacobian(
         self,
         free_array: np.ndarray,
@@ -539,68 +707,14 @@ class ResidualComputer:
 
         positions = self.state_buffer.positions
         derived_jacobians: dict[PointKey, dict[PointKey, np.ndarray]] = {}
-
-        def derived_point_jacobian(
-            point_id: PointKey,
-        ) -> dict[PointKey, np.ndarray]:
-            blocks = derived_jacobians.get(point_id)
-            if blocks is None:
-                blocks = self.derived_manager.compute_point_jacobian(
-                    point_id,
-                    positions,
-                    self.point_var_offsets.keys(),
-                )
-                derived_jacobians[point_id] = blocks
-            return blocks
-
-        # Constraint rows.
-        for i, (compute_fn, point_ids) in enumerate(self.jac_plan):
-            try:
-                derivs = compute_fn(positions)
-            except ZeroDivisionError:
-                # Singularity at an exactly-satisfied constraint (e.g. point
-                # already on the line).  The residual is zero so this row's
-                # contribution to J^T r is zero -- safe to leave as zeros.
-                continue
-
-            for point_index, point_id in enumerate(point_ids):
-                d_start = 3 * point_index
-                point_partial = derivs[d_start : d_start + 3]
-                direct_col = self.point_var_offsets.get(point_id)
-                if direct_col is not None:
-                    jac[i, direct_col : direct_col + 3] += point_partial
-                    continue
-                if point_id not in self.derived_manager.spec.functions:
-                    continue
-                for dependency, block in derived_point_jacobian(point_id).items():
-                    dependency_col = self.point_var_offsets[dependency]
-                    jac[i, dependency_col : dependency_col + 3] += point_partial @ block
-
-        # Target rows: each scalar target supplies analytical point partials.
-        offset = self.n_constraints
-        for i, target in enumerate(step_targets):
-            row = offset + i
-            has_structural_dependency = False
-            for point_id, point_partial in target.coordinate.point_partials(positions):
-                direct_col = self.point_var_offsets.get(point_id)
-                if direct_col is not None:
-                    has_structural_dependency = True
-                    jac[row, direct_col : direct_col + 3] += point_partial
-                    continue
-                if point_id not in self.derived_manager.spec.functions:
-                    continue
-                for dependency, block in derived_point_jacobian(point_id).items():
-                    has_structural_dependency = True
-                    dependency_col = self.point_var_offsets[dependency]
-                    jac[row, dependency_col : dependency_col + 3] += (
-                        point_partial @ block
-                    )
-            if not has_structural_dependency:
-                raise ValueError(
-                    f"{target.coordinate.coordinate_description.capitalize()} has "
-                    "no free or "
-                    "derived point dependency and cannot define a solver row."
-                )
+        self._populate_constraint_jacobian(positions, jac, derived_jacobians)
+        self._populate_target_jacobian(
+            positions,
+            step_targets,
+            jac,
+            row_offset=self.n_constraints,
+            derived_jacobians=derived_jacobians,
+        )
 
         return jac.copy()
 
@@ -676,6 +790,174 @@ def describe_worst_residual(
     return f"target '{target.coordinate.id}' ({target.coordinate.type.value})"
 
 
+class SweepStepError(RuntimeError):
+    """One sweep step ended without an acceptable solution."""
+
+    def __init__(self, message: str, solver_info: SolverInfo) -> None:
+        super().__init__(message)
+        self.solver_info = solver_info
+
+
+@dataclass(frozen=True)
+class SweepStepFailure:
+    """
+    A grid cell without an acceptable solution.
+
+    Attributes:
+        step: Canonical row-major step index of the cell.
+        targets: Absolute targets requested at the cell, swept targets first.
+        solver_info: Solver effort and remaining residual; never converged.
+        message: Reason the cell was rejected.
+    """
+
+    step: int
+    targets: tuple[CoordinateTarget, ...]
+    solver_info: SolverInfo
+    message: str
+
+
+@dataclass(frozen=True)
+class GridSolution:
+    """
+    Solved grid cells and the cells the mechanism could not reach.
+
+    ``steps``, ``states``, and ``solver_stats`` are aligned and ordered by
+    canonical row-major step index. ``failures`` holds every remaining cell in
+    the same order, so the two sets together cover the grid exactly once.
+    """
+
+    steps: list[int]
+    states: list[SuspensionState]
+    solver_stats: list[SolverInfo]
+    failures: list[SweepStepFailure]
+
+
+class _SweepStepSolver:
+    """
+    Solve individual sweep steps against buffers shared by the whole sweep.
+
+    All state and residual buffers are reused across evaluations to minimize
+    allocations.
+    """
+
+    def __init__(
+        self,
+        initial_state: SuspensionState,
+        constraints: list[Constraint],
+        sweep_config: SweepConfig,
+        derived_manager: DerivedPointsManager,
+        solver_config: SolverConfig,
+    ) -> None:
+        self.constraints = constraints
+        self.derived_manager = derived_manager
+        self.solver_config = solver_config
+
+        # Capture path holds once at the sweep reference state, then reuse their
+        # absolute values at every nonlinear solve step.
+        held_targets = list(sweep_config.hold.materialize(initial_state.positions))
+        self.sweep_targets = [
+            [
+                *convert_targets_to_absolute(
+                    [sweep[i] for sweep in sweep_config.target_sweeps], initial_state
+                ),
+                *held_targets,
+            ]
+            for i in range(sweep_config.n_steps)
+        ]
+
+        # Working state reused across the sweep; mutated in-place for performance.
+        self.working_state = initial_state.copy()
+        self.residual_computer = ResidualComputer(
+            constraints=constraints,
+            derived_manager=derived_manager,
+            state_buffer=self.working_state,
+            n_target_variables=(
+                len(sweep_config.target_sweeps) + len(sweep_config.hold.coordinates)
+            ),
+        )
+
+    def solve(
+        self,
+        step_index: int,
+        x_0: np.ndarray,
+        finalize: Callable[[dict[PointKey, Point3]], None],
+    ) -> tuple[SuspensionState, SolverInfo, np.ndarray]:
+        """
+        Solve one step from the free-point guess ``x_0``.
+
+        Returns the finalized state, its solver information, and the solved
+        free-point array.
+
+        Raises:
+            SweepStepError: If the optimizer fails, its residual is too large, or
+                the solved positions cannot be finalized.
+        """
+        step_targets = self.sweep_targets[step_index]
+        result = solve_least_squares_problem(
+            residual_function=self.residual_computer.compute,
+            x_0=x_0,
+            args=(step_targets,),
+            solver_config=self.solver_config,
+            n_residuals=self.residual_computer.n_residuals,
+            jacobian_function=self.residual_computer.compute_jacobian,  # pyright: ignore[reportArgumentType]
+        )
+        step_max_residual = (
+            float(np.max(np.abs(result.fun))) if len(result.fun) > 0 else 0.0
+        )
+
+        if not result.success:
+            raise SweepStepError(
+                f"Solver failed to converge at sweep step {step_index} for targets: "
+                f"{step_targets}.\nMessage: {result.message}",
+                SolverInfo(False, result.nfev, step_max_residual),
+            )
+
+        # Optimizer convergence does not prove feasibility: least squares can
+        # converge to a compromise when the requested mechanism state is
+        # unreachable. Reject that state before it enters the sweep history.
+        tolerance = self.solver_config.residual_tolerance
+        if step_max_residual > tolerance:
+            worst = describe_worst_residual(result.fun, self.constraints, step_targets)
+            raise SweepStepError(
+                f"Solve at sweep step {step_index} did not reach an acceptable "
+                f"residual: worst residual {step_max_residual:.6g} exceeds the "
+                f"acceptance tolerance {tolerance:.6g}. "
+                f"Worst residual row: {worst}. The mechanism likely cannot reach "
+                "the requested targets (kinematic lock-out / infeasible target "
+                "combination).",
+                SolverInfo(False, result.nfev, step_max_residual),
+            )
+
+        # Synchronize working_state with the accepted solution. The solver
+        # evaluates residuals at many candidate positions during the solve,
+        # mutating working_state each time. When it terminates, working_state
+        # may be left at a position from gradient estimation (e.g., x* + epsilon)
+        # rather than the actual solution x*. We must explicitly restore it to
+        # result.x to ensure the stored state matches the returned solution.
+        #
+        # This synchronization is necessary because we reuse working_state across all
+        # residual evaluations for performance (avoiding dict allocations on each call).
+        # The tradeoff is this explicit sync requirement.
+        self.working_state.update_from_array(result.x)
+        self.derived_manager.update_in_place(self.working_state.positions)
+        try:
+            finalize(self.working_state.positions)
+        except ValueError as error:
+            raise SweepStepError(
+                f"Solved positions at sweep step {step_index} could not be "
+                f"finalized: {error}",
+                SolverInfo(False, result.nfev, step_max_residual),
+            ) from error
+
+        return (
+            self.working_state.copy(),
+            SolverInfo(
+                converged=True, nfev=result.nfev, max_residual=step_max_residual
+            ),
+            result.x,
+        )
+
+
 def solve_suspension_sweep(
     initial_state: SuspensionState,
     constraints: list[Constraint],
@@ -714,107 +996,165 @@ def solve_suspension_sweep(
         - solver_stats: List of solver diagnostics for each step
 
     Raises:
-        ValueError: If the system is underdetermined (more variables than residuals).
-        RuntimeError: If the solver fails to converge at any step.
+        ValueError: If the sweep is a grid, or if the system is underdetermined
+            (more variables than residuals).
+        SweepStepError: If any step has no acceptable solution.
     """
-    # Capture path holds once at the sweep reference state, then reuse their
-    # absolute values at every nonlinear solve step.
-    held_targets = list(sweep_config.hold.materialize(initial_state.positions))
-    sweep_targets = [
-        [
-            *convert_targets_to_absolute(
-                [sweep[i] for sweep in sweep_config.target_sweeps], initial_state
-            ),
-            *held_targets,
-        ]
-        for i in range(sweep_config.n_steps)
-    ]
+    if sweep_config.grid is not None:
+        raise ValueError("Grid sweeps must be solved with solve_grid_sweep().")
 
-    # Working state reused across the sweep; mutated in-place for performance.
-    working_state = initial_state.copy()
-
-    # For each step in our sweep, we will keep a copy of the solved state. This is
-    # our result dataset.
+    step_solver = _SweepStepSolver(
+        initial_state, constraints, sweep_config, derived_manager, solver_config
+    )
     solution_states: list[SuspensionState] = []
     solver_stats: list[SolverInfo] = []
 
-    # Create residual computer with pre-allocated buffers.
-    # This single instance is reused across all solver evaluations in the sweep.
-    residual_computer = ResidualComputer(
-        constraints=constraints,
-        derived_manager=derived_manager,
-        state_buffer=working_state,
-        n_target_variables=(
-            len(sweep_config.target_sweeps) + len(sweep_config.hold.coordinates)
-        ),
-    )
-
-    # Initial guess built from the working state's free points.
-    x_0 = working_state.get_free_array()
-
-    # Both counts are fixed for the entire sweep, so pass the residual count through
-    # the shared least-squares helper for LM dimension validation.
-    n_residuals = residual_computer.n_residuals
-
-    for step_index, step_targets in enumerate(sweep_targets):
-        result = solve_least_squares_problem(
-            residual_function=residual_computer.compute,
-            x_0=x_0,
-            args=(step_targets,),
-            solver_config=solver_config,
-            n_residuals=n_residuals,
-            jacobian_function=residual_computer.compute_jacobian,  # pyright: ignore[reportArgumentType]
-        )
-
-        if not result.success:
-            raise RuntimeError(
-                f"Solver failed to converge for targets: {step_targets}."
-                f"\nMessage: {result.message}"
-            )
-
-        # Optimizer convergence does not prove feasibility: least squares can
-        # converge to a compromise when the requested mechanism state is
-        # unreachable. Reject that state before it enters the sweep history.
-        step_max_residual = (
-            float(np.max(np.abs(result.fun))) if len(result.fun) > 0 else 0.0
-        )
-        if step_max_residual > solver_config.residual_tolerance:
-            worst = describe_worst_residual(result.fun, constraints, step_targets)
-            raise RuntimeError(
-                f"Solve at sweep step {step_index} did not reach an acceptable "
-                f"residual: worst residual {step_max_residual:.6g} exceeds the "
-                f"acceptance tolerance {solver_config.residual_tolerance:.6g}. "
-                f"Worst residual row: {worst}. The mechanism likely cannot reach "
-                "the requested targets (kinematic lock-out / infeasible target "
-                "combination)."
-            )
-
-        # Synchronize working_state with the accepted solution. The solver
-        # evaluates residuals at many candidate positions during the solve,
-        # mutating working_state each time. When it terminates, working_state
-        # may be left at a position from gradient estimation (e.g., x* + epsilon)
-        # rather than the actual solution x*. We must explicitly restore it to
-        # result.x to ensure the stored state matches the returned solution.
-        #
-        # This synchronization is necessary because we reuse working_state across all
-        # residual evaluations for performance (avoiding dict allocations on each call).
-        # The tradeoff is this explicit sync requirement.
-        working_state.update_from_array(result.x)
-        derived_manager.update_in_place(working_state.positions)
-        finalize_state(working_state.positions)
-
-        # Store finalized state for this step.
-        solution_states.append(working_state.copy())
-
-        # Collect solver information for this step.
-        solver_info = SolverInfo(
-            converged=result.success,
-            nfev=result.nfev,
-            max_residual=step_max_residual,
-        )
+    # Each result becomes the first guess for the next step.
+    x_0 = initial_state.get_free_array()
+    for step_index in range(sweep_config.n_steps):
+        state, solver_info, x_0 = step_solver.solve(step_index, x_0, finalize_state)
+        solution_states.append(state)
         solver_stats.append(solver_info)
 
-        # The result becomes our local first guess for the next step.
-        x_0 = result.x
-
     return solution_states, solver_stats
+
+
+def grid_root_indices(
+    grid: SweepGrid,
+    sweep_targets: Sequence[Sequence[CoordinateTarget]],
+    initial_state: SuspensionState,
+    n_swept: int,
+) -> tuple[int, ...]:
+    """Return the grid cell closest to ``initial_state`` in normalized target space.
+
+    Starting a spanning-tree grid solve near the design state avoids jumping
+    straight from the initial pose to an extreme corner of a multi-dimensional
+    sweep range.
+    """
+    if n_swept == 0 or not sweep_targets:
+        return (0,) * len(grid.shape)
+
+    initial_values = [
+        sweep_targets[0][dim].coordinate.measure(initial_state.positions)
+        for dim in range(n_swept)
+    ]
+    spans: list[float] = []
+    for dim in range(n_swept):
+        dim_values = [targets[dim].value for targets in sweep_targets]
+        span = max(dim_values) - min(dim_values)
+        spans.append(span if span > 0.0 else 1.0)
+
+    best_step = 0
+    best_distance = float("inf")
+    for step_index, targets in enumerate(sweep_targets):
+        distance = sum(
+            ((targets[dim].value - initial_values[dim]) / spans[dim]) ** 2
+            for dim in range(n_swept)
+        )
+        if distance < best_distance:
+            best_distance = distance
+            best_step = step_index
+    return grid.step_indices(best_step)
+
+
+def _nearest_solved_step(
+    grid: SweepGrid, step: int, solved_steps: Iterable[int]
+) -> int | None:
+    """Return the solved cell fewest grid moves from ``step``, if any."""
+    indices = grid.step_indices(step)
+    return min(
+        solved_steps,
+        key=lambda solved: sum(
+            abs(a - b) for a, b in zip(indices, grid.step_indices(solved), strict=True)
+        ),
+        default=None,
+    )
+
+
+def solve_grid_sweep(
+    initial_state: SuspensionState,
+    constraints: list[Constraint],
+    sweep_config: SweepConfig,
+    derived_manager: DerivedPointsManager,
+    solver_config: SolverConfig = SolverConfig(),
+    *,
+    finalize_step: Callable[[int, int | None, dict[PointKey, Point3]], None],
+) -> GridSolution:
+    """
+    Solve a structured grid sweep, warm-starting each cell from a neighbor.
+
+    Cells are visited along a spanning tree rooted at the cell closest to
+    ``initial_state``. The extremes of a grid can combine targets that the
+    mechanism cannot reach together, so a cell without an acceptable solution is
+    recorded as a failure and the remaining cells are still solved. A cell whose
+    tree parent failed starts from the nearest solved cell instead.
+
+    Args:
+        initial_state: The suspension state that resolves relative targets.
+        constraints: List of geometric constraints to satisfy.
+        sweep_config: Sweep configuration carrying grid metadata.
+        derived_manager: Manager to compute derived points in-place.
+        solver_config: Configuration parameters for the solver.
+        finalize_step: Required finalizer invoked on every accepted cell as
+            ``(step, seed_step, positions)`` before its state is stored.
+            ``seed_step`` is the already-solved cell that supplied the first
+            guess, or None when ``initial_state`` did.
+
+    Returns:
+        Solved and failed cells in canonical row-major order.
+
+    Raises:
+        ValueError: If the sweep is not a grid or the system is underdetermined.
+        SweepStepError: If no cell has an acceptable solution.
+    """
+    grid = sweep_config.grid
+    if grid is None:
+        raise ValueError("solve_grid_sweep() requires a sweep with grid metadata.")
+
+    step_solver = _SweepStepSolver(
+        initial_state, constraints, sweep_config, derived_manager, solver_config
+    )
+    root_indices = grid_root_indices(
+        grid,
+        step_solver.sweep_targets,
+        initial_state,
+        len(sweep_config.target_sweeps),
+    )
+    initial_x_0 = initial_state.get_free_array()
+    solved: dict[int, tuple[SuspensionState, SolverInfo, np.ndarray]] = {}
+    failures: dict[int, SweepStepFailure] = {}
+    for step, parent_step in grid.solve_order_and_parents(root_indices):
+        seed_step = (
+            parent_step
+            if parent_step in solved
+            else _nearest_solved_step(grid, step, solved)
+        )
+        x_0 = initial_x_0 if seed_step is None else solved[seed_step][2]
+        try:
+            solved[step] = step_solver.solve(
+                step,
+                x_0,
+                partial(finalize_step, step, seed_step),
+            )
+        except SweepStepError as error:
+            failures[step] = SweepStepFailure(
+                step=step,
+                targets=tuple(step_solver.sweep_targets[step]),
+                solver_info=error.solver_info,
+                message=str(error),
+            )
+
+    if not solved:
+        first_failure = failures[min(failures)]
+        raise SweepStepError(
+            f"No grid cell has an acceptable solution. {first_failure.message}",
+            first_failure.solver_info,
+        )
+
+    steps = sorted(solved)
+    return GridSolution(
+        steps=steps,
+        states=[solved[step][0] for step in steps],
+        solver_stats=[solved[step][1] for step in steps],
+        failures=[failures[step] for step in sorted(failures)],
+    )
