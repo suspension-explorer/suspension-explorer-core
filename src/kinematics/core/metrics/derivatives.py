@@ -309,9 +309,7 @@ class DerivativeMetricDefinition:
                 "Scalar driver requires an explicit driving point for tangent selection"
             )
 
-        strongest: TangentField | None = None
-        strongest_positions: DualPositions | None = None
-        strongest_signed_rate = 0.0
+        strongest: tuple[TangentField, DualPositions, float] | None = None
         strongest_rate = 0.0
         tied = False
         for index, tangent in enumerate(tangents):
@@ -324,9 +322,7 @@ class DerivativeMetricDefinition:
             signed_driver_rate = self.driver.evaluate(positions).deriv
             driver_rate = abs(signed_driver_rate)
             if driver_rate > strongest_rate + EPS_GEOMETRIC:
-                strongest = tangent
-                strongest_positions = positions
-                strongest_signed_rate = signed_driver_rate
+                strongest = (tangent, positions, signed_driver_rate)
                 strongest_rate = driver_rate
                 tied = False
             elif (
@@ -341,9 +337,7 @@ class DerivativeMetricDefinition:
                 f"Ambiguous derivative driver for column '{self.column_name}': "
                 "multiple matching tangents have equal strength"
             )
-        assert strongest is not None
-        assert strongest_positions is not None
-        return strongest, strongest_positions, strongest_signed_rate
+        return strongest
 
     def evaluate(self, state: SuspensionState, tangent: TangentField) -> float:
         """Evaluate along a chassis-space solution-manifold tangent.

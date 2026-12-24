@@ -789,47 +789,6 @@ def describe_worst_residual(
     return f"target '{target.coordinate.id}' ({target.coordinate.type.value})"
 
 
-def _predict_initial_guess(
-    residual_computer: ResidualComputer,
-    x_prev2: np.ndarray,
-    x_prev1: np.ndarray,
-    t_prev2: np.ndarray,
-    t_prev1: np.ndarray,
-    t_curr: np.ndarray,
-    step_targets: Sequence[CoordinateTarget],
-) -> np.ndarray:
-    """
-    Predict a secant warm-start and accept it only when it lowers the residual.
-
-    Extrapolates along the previous solved step scaled by the target-space
-    step ratio. If the predicted guess fails evaluation, produces non-finite
-    residuals, or does not strictly reduce the Euclidean residual norm relative
-    to the previous solved state, falls back to ``x_prev1``.
-    """
-    dt_prev = t_prev1 - t_prev2
-    prev_norm_sq = float(np.dot(dt_prev, dt_prev))
-    if prev_norm_sq <= 0.0:
-        return x_prev1
-
-    dt_curr = t_curr - t_prev1
-    step_ratio = float(np.dot(dt_curr, dt_prev) / prev_norm_sq)
-    if not np.isfinite(step_ratio) or step_ratio == 0.0:
-        return x_prev1
-
-    x_pred = x_prev1 + (x_prev1 - x_prev2) * step_ratio
-    try:
-        r_pred = residual_computer.compute(x_pred, step_targets)
-    except (ValueError, ZeroDivisionError):
-        return x_prev1
-    if not np.all(np.isfinite(r_pred)):
-        return x_prev1
-
-    r_prev = residual_computer.compute(x_prev1, step_targets)
-    if float(np.dot(r_pred, r_pred)) < float(np.dot(r_prev, r_prev)):
-        return x_pred
-    return x_prev1
-
-
 def solve_suspension_sweep(
     initial_state: SuspensionState,
     constraints: list[Constraint],
@@ -905,37 +864,12 @@ def solve_suspension_sweep(
 
     # Initial guess built from the working state's free points.
     x_0 = working_state.get_free_array()
-    x_prev2: np.ndarray | None = None
-    x_prev1: np.ndarray | None = None
-    t_prev2: np.ndarray | None = None
-    t_prev1: np.ndarray | None = None
 
     # Both counts are fixed for the entire sweep, so pass the residual count through
     # the shared least-squares helper for LM dimension validation.
     n_residuals = residual_computer.n_residuals
 
     for step_index, step_targets in enumerate(sweep_targets):
-        t_curr = np.fromiter(
-            (target.value for target in step_targets),
-            dtype=np.float64,
-            count=len(step_targets),
-        )
-        if (
-            x_prev2 is not None
-            and x_prev1 is not None
-            and t_prev2 is not None
-            and t_prev1 is not None
-        ):
-            x_0 = _predict_initial_guess(
-                residual_computer,
-                x_prev2,
-                x_prev1,
-                t_prev2,
-                t_prev1,
-                t_curr,
-                step_targets,
-            )
-
         result = solve_least_squares_problem(
             residual_function=residual_computer.compute,
             x_0=x_0,
@@ -994,10 +928,6 @@ def solve_suspension_sweep(
         solver_stats.append(solver_info)
 
         # The result becomes our local first guess for the next step.
-        x_prev2 = x_prev1
-        x_prev1 = result.x
-        t_prev2 = t_prev1
-        t_prev1 = t_curr
         x_0 = result.x
 
     return solution_states, solver_stats

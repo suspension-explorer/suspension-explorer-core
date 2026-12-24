@@ -253,7 +253,12 @@ def _shared_constraint_tangent_spaces(
     suspension: Suspension,
     states: Sequence[SuspensionState],
 ) -> list[StateConstraintTangentSpace] | None:
-    """Compute per-state permanent-constraint null spaces once for sweep consumers."""
+    """Compute per-state permanent-constraint null spaces once for sweep consumers.
+
+    Returns None on failure. Sweep tangents and steering axes then each compute
+    their own space, so either can fail and report its own diagnostic without
+    aborting the other.
+    """
     if not states:
         return []
     try:

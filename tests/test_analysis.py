@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 import yaml
 
+import kinematics.core.analysis as analysis_module
 from kinematics.cli.io.loaders import load_geometry
 from kinematics.cli.io.sweep_loader import load_sweep
 from kinematics.core.analysis import (
@@ -172,8 +173,6 @@ def test_diagnostic_failure_is_advisory(monkeypatch) -> None:
 
 
 def test_setup_reference_failure_is_visible(monkeypatch) -> None:
-    import kinematics.core.analysis as analysis_module
-
     suspension = load_geometry(DATA_DIR / "corner_strut_geometry.yaml")
     sweep = load_sweep(DATA_DIR / "sweep.yaml", suspension)
     evaluated = solve_evaluated_sweep(suspension, sweep)
@@ -230,8 +229,6 @@ def _assert_reference_matches(
 def test_setup_reference_reuses_matching_sweep_frame(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import kinematics.core.analysis as analysis_module
-
     suspension = load_geometry(DATA_DIR / "axle_geometry_rocker.yaml")
     sweep = load_sweep(DATA_DIR / "axle_rocker_sweep.yaml", suspension)
     evaluated = solve_evaluated_sweep(suspension, sweep)
@@ -261,8 +258,6 @@ def test_setup_reference_reuses_matching_sweep_frame(
 def test_setup_reference_reuse_matches_separate_solve_with_length_shims(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import kinematics.core.analysis as analysis_module
-
     data = cast(
         "dict[str, object]",
         yaml.safe_load(
@@ -312,8 +307,6 @@ def test_setup_reference_reuse_matches_separate_solve_with_length_shims(
 def test_setup_reference_reuse_handles_absolute_match_and_missing_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import kinematics.core.analysis as analysis_module
-
     suspension = load_geometry(DATA_DIR / "geometry.yaml")
     initial_z = float(
         suspension.initial_state().positions[PointID.WHEEL_CENTER][Axis.Z]

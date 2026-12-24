@@ -223,34 +223,3 @@ def test_solve_sweep_rejects_converged_infeasible_target(
             derived_manager=make_noop_derived_manager(),
             finalize_state=lambda positions: None,
         )
-
-
-def test_predictor_warm_start_handles_direction_reversal_and_nonuniform_steps(
-    simple_positions,
-    simple_constraints,
-) -> None:
-    initial_state = SuspensionState(
-        positions=simple_positions,
-        free_points={PointID.LOWER_WISHBONE_OUTBOARD},
-    )
-    displacements = [0.0, 0.25, 0.75, 0.75, -0.5, -0.75]
-    targets = [
-        PointCoordinate(
-            PointID.LOWER_WISHBONE_OUTBOARD, CoordinateAxis(Axis.Z), Scope.CORNER
-        ).target(displacement, TargetValueMode.RELATIVE)
-        for displacement in displacements
-    ]
-
-    states, stats = solve_suspension_sweep(
-        initial_state=initial_state,
-        constraints=simple_constraints,
-        sweep_config=SweepConfig([targets]),
-        derived_manager=make_noop_derived_manager(),
-        finalize_state=lambda positions: None,
-    )
-
-    assert all(stat.converged for stat in stats)
-    for state, displacement in zip(states, displacements, strict=True):
-        assert state.positions[PointID.LOWER_WISHBONE_OUTBOARD][Axis.Z] == (
-            pytest.approx(displacement, abs=1e-9)
-        )
