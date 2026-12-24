@@ -337,7 +337,7 @@ coordinates such as `rack` remain unsided. A physical `trackrod_inboard` point
 target does not substitute for the named rack actuator coordinate.
 
 All swept target sequences must have the same number of values. Multiple targets are
-paired by index rather than expanded into a Cartesian product. Use `start`,
+paired by index; use a [grid sweep](#grid-sweeps) to solve every combination. Use `start`,
 `stop`, and the file-level `steps`, or give every target an equal-length
 `values` list. A profile must contain at least one swept target in addition to
 any held controls.
@@ -453,6 +453,46 @@ targets:
     mode: relative
     values: [0, 0, 0]
 ```
+
+## Grid sweeps
+
+A grid sweep solves every combination of two or more independent motions, for
+example bump against steer. Replace `targets` with named `axes`:
+
+```yaml
+version: 1
+axes:
+  - name: bump
+    steps: 9
+    targets:
+      - type: point
+        point: wheel_center
+        side: left
+        direction: { axis: z }
+        mode: relative
+        start: -40
+        stop: 40
+
+  - name: steer
+    steps: 5
+    targets:
+      - type: actuator_position
+        actuator: rack
+        direction: { axis: y }
+        mode: relative
+        start: -20
+        stop: 20
+```
+
+Targets within one axis are paired by index, so an axle roll axis lists opposing
+left and right wheel-center targets. Axis names are lowercase `snake_case`. Place
+held controls in a top-level `holds` list, each with `hold: true`.
+
+Results are in row-major order with the last axis varying fastest, and exports add
+a `grid_<axis>_index` column per axis. The extremes of a grid can combine motions
+that the mechanism cannot reach together. Such a cell keeps its row, with
+`solver_converged` false and empty results, and a diagnostic reports how many cells
+were left empty.
 
 ## Python API
 

@@ -311,8 +311,9 @@ class Suspension(ABC):
     def topology_diagnostics(
         self,
         states: list[SuspensionState],
+        steps: Sequence[int],
     ) -> list[DiagnosticIssue]:
-        """Return advisory checks owned by this concrete topology."""
+        """Return advisory checks owned by this topology for states at ``steps``."""
         return []
 
     def output_points(self) -> tuple[PointKey, ...]:

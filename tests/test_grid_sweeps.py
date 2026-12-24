@@ -25,7 +25,7 @@ from kinematics.core.points.derived.manager import DerivedPointsManager
 from kinematics.core.primitives.constants import TEST_TOLERANCE
 from kinematics.core.primitives.geometry import Point3
 from kinematics.core.primitives.point_ref import PointRef, Side
-from kinematics.core.solver import SolverInfo, solve_suspension_sweep
+from kinematics.core.solver import SolverInfo, SweepStepError, solve_grid_sweep
 from kinematics.core.state import SuspensionState
 from kinematics.core.steering_axis import SteeringResponseStatus
 from kinematics.core.sweep import (
@@ -765,14 +765,15 @@ def test_axle_2d_coupled_steer_grid_sweep(
         )
 
     # Raw states finalized via evaluate_solved_sweep must match solve_sweep closure.
-    raw_states, raw_stats = solve_suspension_sweep(
+    raw = solve_grid_sweep(
         initial_state=axle.initial_state(),
         constraints=axle.constraints(),
         sweep_config=sweep,
         derived_manager=DerivedPointsManager(axle.derived_spec()),
-        finalize_state=lambda _positions: None,
+        finalize_step=lambda _step, _seed_step, _positions: None,
     )
-    re_evaluated = evaluate_solved_sweep(axle, sweep, raw_states, raw_stats)
+    assert raw.failures == []
+    re_evaluated = evaluate_solved_sweep(axle, sweep, raw.states, raw.solver_stats)
     contact_refs = (
         PointRef(Side.LEFT, PointID.WHEEL_CONTACT_CENTER),
         PointRef(Side.RIGHT, PointID.WHEEL_CONTACT_CENTER),
@@ -865,7 +866,7 @@ def test_grid_continuity_detects_synthetic_branch_snap() -> None:
     stats = [SolverInfo(True, 1, 0.0) for _ in states]
     fake_suspension = SimpleNamespace(
         free_points=lambda: (PointID.WHEEL_CENTER,),
-        topology_diagnostics=lambda _states: [],
+        topology_diagnostics=lambda _states, _steps: [],
     )
 
     diagnostics = diagnose_sweep(fake_suspension, states, stats, grid=grid)  # ty: ignore[invalid-argument-type]
@@ -877,6 +878,165 @@ def test_grid_continuity_detects_synthetic_branch_snap() -> None:
     assert jump_issues
     flagged_steps = {issue.step for issue in jump_issues}
     assert grid.flat_index((2, 2)) in flagged_steps
+
+
+# ---------------------------------------------------------------------------
+# Infeasible cells
+# ---------------------------------------------------------------------------
+
+# The extreme bump and rack combinations of this grid lock the test corner out;
+# each axis stays reachable on its own.
+_PARTLY_INFEASIBLE_GRID = _corner_bump_steer_grid_dict(
+    bump_steps=5,
+    steer_steps=5,
+    bump_range=(-180.0, 180.0),
+    steer_range=(-120.0, 120.0),
+)
+
+
+def test_infeasible_cells_do_not_discard_the_solved_grid() -> None:
+    suspension = load_geometry(DATA_DIR / "geometry.yaml")
+    sweep = build_sweep(_PARTLY_INFEASIBLE_GRID, suspension)
+    assert sweep.grid is not None
+
+    evaluated = solve_evaluated_sweep(suspension, sweep)
+
+    failed_steps = [failure.step for failure in evaluated.failures]
+    assert failed_steps
+    assert sorted([*evaluated.steps, *failed_steps]) == list(range(25))
+    assert sweep.grid.flat_index((2, 2)) in evaluated.steps
+    for failure in evaluated.failures:
+        assert not failure.solver_info.converged
+        assert failure.solver_info.max_residual > 0.0
+
+    # Solved cells still satisfy their own targets, not a neighbor's.
+    initial_positions = suspension.initial_state().positions
+    for step, state in zip(evaluated.steps, evaluated.states, strict=True):
+        for dimension in sweep.target_sweeps:
+            coordinate = dimension[step].coordinate
+            assert coordinate.measure(state.positions) == pytest.approx(
+                coordinate.measure(initial_positions) + dimension[step].value,
+                abs=1e-3,
+            )
+
+    # Derivatives survive, and one diagnostic summarizes the missing cells.
+    assert evaluated.metrics.derivative_error is None
+    convergence_issues = [
+        issue
+        for issue in evaluated.diagnostics
+        if issue.category is DiagnosticCategory.CONVERGENCE
+    ]
+    assert len(convergence_issues) == 1
+    assert convergence_issues[0].step == failed_steps[0]
+    assert f"{len(failed_steps)} of 25 grid cells" in convergence_issues[0].message
+
+    # The strict entry point refuses to return a partial grid.
+    with pytest.raises(SweepStepError, match=r"grid cells have no acceptable"):
+        solve_sweep(suspension, sweep)
+
+
+def test_infeasible_cells_match_cells_that_fail_from_the_design_state() -> None:
+    suspension = load_geometry(DATA_DIR / "geometry.yaml")
+    sweep = build_sweep(_PARTLY_INFEASIBLE_GRID, suspension)
+    evaluated = solve_evaluated_sweep(suspension, sweep)
+
+    # Neighbor seeding must not reject a cell that solves from the design state.
+    for failure in evaluated.failures:
+        single_cell = SweepConfig(
+            [[dimension[failure.step]] for dimension in sweep.target_sweeps]
+        )
+        with pytest.raises(SweepStepError):
+            solve_sweep(suspension, single_cell)
+
+
+def test_grid_without_any_feasible_cell_raises() -> None:
+    suspension = load_geometry(DATA_DIR / "geometry.yaml")
+    sweep = build_sweep(
+        _corner_bump_steer_grid_dict(
+            bump_steps=2, steer_steps=2, bump_range=(900.0, 1000.0)
+        ),
+        suspension,
+    )
+    with pytest.raises(SweepStepError, match=r"No grid cell"):
+        solve_evaluated_sweep(suspension, sweep)
+
+
+def test_ground_closure_failure_rejects_only_its_own_cell() -> None:
+    axle = load_geometry(DATA_DIR / "axle_geometry.yaml")
+    sweep = build_sweep(
+        _axle_coupled_steer_grid_dict(
+            axis_name="roll",
+            left_range=(-10.0, 10.0),
+            right_range=(10.0, -10.0),
+            axis_steps=3,
+            steer_steps=3,
+        ),
+        axle,
+    )
+
+    def reject_first_cell(
+        step: int, _seed_step: int | None, _positions: object
+    ) -> None:
+        if step == 0:
+            raise ValueError("synthetic closure failure")
+
+    solution = solve_grid_sweep(
+        initial_state=axle.initial_state(),
+        constraints=axle.constraints(),
+        sweep_config=sweep,
+        derived_manager=DerivedPointsManager(axle.derived_spec()),
+        finalize_step=reject_first_cell,
+    )
+    assert solution.steps == list(range(1, 9))
+    assert [failure.step for failure in solution.failures] == [0]
+    assert "synthetic closure failure" in solution.failures[0].message
+
+
+def test_analysis_and_exports_keep_infeasible_cells_as_empty_rows(
+    tmp_path: Path,
+) -> None:
+    suspension = load_geometry(DATA_DIR / "geometry.yaml")
+    sweep = build_sweep(_PARTLY_INFEASIBLE_GRID, suspension)
+    analysis = analyze_sweep(suspension, sweep)
+
+    assert [frame.index for frame in analysis.frames] == list(range(25))
+    failed_steps = {
+        frame.index for frame in analysis.frames if not frame.solver.converged
+    }
+    assert failed_steps
+    for frame in analysis.frames:
+        assert bool(frame.positions) == (frame.index not in failed_steps)
+        assert bool(frame.metrics) == (frame.index not in failed_steps)
+        assert frame.grid_indices is not None
+
+    # Requested values fill the gaps, so each axis stays regular.
+    bump_values, steer_values = (
+        np.reshape(parameter.values, (5, 5)) for parameter in analysis.sweep_parameters
+    )
+    np.testing.assert_allclose(bump_values - bump_values[:, :1], 0.0, atol=1e-3)
+    np.testing.assert_allclose(steer_values - steer_values[:1, :], 0.0, atol=1e-3)
+
+    sweep_path = tmp_path / "grid.yaml"
+    sweep_path.write_text(yaml.safe_dump(_PARTLY_INFEASIBLE_GRID), encoding="utf-8")
+    for name in ("grid.parquet", "grid.csv"):
+        run_sweep_files(DATA_DIR / "geometry.yaml", sweep_path, tmp_path / name)
+    table = pq.read_table(tmp_path / "grid.parquet")
+    assert table.num_rows == 25
+    rows = table.to_pylist()
+    for row in rows:
+        failed = row["step_index"] in failed_steps
+        assert row["solver_converged"] is not failed
+        assert (row["camber"] is None) == failed
+        assert (row["wheel_center_z"] is None) == failed
+        assert row["target_wheel_center_z"] is not None
+    csv_lines = (tmp_path / "grid.csv").read_text(encoding="utf-8").splitlines()
+    csv_rows = list(
+        csv.DictReader(line for line in csv_lines if not line.startswith("#"))
+    )
+    assert len(csv_rows) == 25
+    assert {
+        int(row["step_index"]) for row in csv_rows if row["camber"] == ""
+    } == failed_steps
 
 
 # ---------------------------------------------------------------------------

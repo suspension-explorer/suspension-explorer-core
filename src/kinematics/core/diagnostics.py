@@ -8,6 +8,7 @@ checks belong with the topology that defines them.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from statistics import median
@@ -118,6 +119,7 @@ def diagnose_sweep(
     states: list[SuspensionState],
     stats: list[SolverInfo],
     *,
+    steps: Sequence[int] | None = None,
     grid: SweepGrid | None = None,
 ) -> SweepDiagnostics:
     """
@@ -127,6 +129,8 @@ def diagnose_sweep(
         suspension: Suspension that produced the states.
         states: Solved states in sweep order.
         stats: Solver information aligned with the states.
+        steps: Sweep step index of each state. Defaults to consecutive steps;
+            grids with unsolved cells pass the indices of their solved cells.
         grid: Optional multi-dimensional grid metadata. When supplied, free-point
             continuity is evaluated along grid-adjacent axis edges rather than
             across row wraps.
@@ -134,20 +138,25 @@ def diagnose_sweep(
     Returns:
         Aggregated diagnostic findings.
     """
-    issues = _check_convergence_and_residual(stats)
-    issues.extend(_check_continuity(suspension, states, grid=grid))
-    issues.extend(suspension.topology_diagnostics(states))
+    state_steps = range(len(states)) if steps is None else steps
+    issues = _check_convergence_and_residual(stats, state_steps)
+    if grid is None:
+        issues.extend(_check_continuity(suspension, states))
+    else:
+        issues.extend(_check_grid_continuity(suspension, states, state_steps, grid))
+    issues.extend(suspension.topology_diagnostics(states, state_steps))
     return SweepDiagnostics(issues=issues)
 
 
 def _check_convergence_and_residual(
     stats: list[SolverInfo],
+    steps: Sequence[int],
 ) -> list[DiagnosticIssue]:
     """
     Report non-convergence and residuals above the acceptance threshold.
     """
     issues: list[DiagnosticIssue] = []
-    for step, info in enumerate(stats):
+    for step, info in zip(steps, stats, strict=True):
         if not info.converged:
             issues.append(
                 DiagnosticIssue(
@@ -177,16 +186,12 @@ def _check_convergence_and_residual(
 def _check_continuity(
     suspension: Suspension,
     states: list[SuspensionState],
-    *,
-    grid: SweepGrid | None = None,
 ) -> list[DiagnosticIssue]:
     """
     Report free-point jumps that are large relative to ordinary sweep steps.
     """
     if len(states) < 2:
         return []
-    if grid is not None:
-        return _check_grid_continuity(suspension, states, grid)
 
     issues: list[DiagnosticIssue] = []
     for key in suspension.free_points():
@@ -221,29 +226,27 @@ def _check_continuity(
 def _check_grid_continuity(
     suspension: Suspension,
     states: list[SuspensionState],
+    steps: Sequence[int],
     grid: SweepGrid,
 ) -> list[DiagnosticIssue]:
     """
-    Report free-point jumps across grid-adjacent cells along each axis.
+    Report free-point jumps between solved, grid-adjacent cells along each axis.
 
     Evaluating thresholds per axis avoids both false-positive jump warnings at
     row wraps and cross-axis scale distortion when grid axes have different
     physical step sizes.
     """
-    if len(states) != grid.n_steps:
-        raise ValueError(
-            f"Grid continuity check expected {grid.n_steps} states for shape "
-            f"{grid.shape}, got {len(states)}."
-        )
-
+    states_by_step = dict(zip(steps, states, strict=True))
     issues: list[DiagnosticIssue] = []
     free_points = tuple(suspension.free_points())
     for axis_index, axis in enumerate(grid.axes):
-        edges = grid.axis_edges(axis_index)
-        if not edges:
-            continue
+        edges = [
+            (step_a, step_b)
+            for step_a, step_b in grid.axis_edges(axis_index)
+            if step_a in states_by_step and step_b in states_by_step
+        ]
         for key in free_points:
-            edge_displacements = _point_edge_displacements(states, key, edges)
+            edge_displacements = _point_edge_displacements(states_by_step, key, edges)
             nonzero = [
                 displacement
                 for _step_a, _step_b, displacement in edge_displacements
@@ -275,17 +278,17 @@ def _check_grid_continuity(
 
 
 def _point_edge_displacements(
-    states: list[SuspensionState],
+    states_by_step: Mapping[int, SuspensionState],
     key: PointKey,
     edges: list[tuple[int, int]],
 ) -> list[tuple[int, int, float]]:
     """
-    Return Euclidean displacements of one point across explicit state-index pairs.
+    Return Euclidean displacements of one point across explicit step pairs.
     """
     displacements: list[tuple[int, int, float]] = []
     for step_a, step_b in edges:
-        point_a = states[step_a].positions.get(key)
-        point_b = states[step_b].positions.get(key)
+        point_a = states_by_step[step_a].positions.get(key)
+        point_b = states_by_step[step_b].positions.get(key)
         if point_a is None or point_b is None:
             displacements.append((step_a, step_b, 0.0))
         else:
