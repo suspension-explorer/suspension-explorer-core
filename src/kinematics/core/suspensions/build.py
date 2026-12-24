@@ -1,7 +1,7 @@
 """Build composed suspensions from validated geometry specifications."""
 
 from collections.abc import Mapping
-from typing import TypeVar, cast
+from typing import cast
 
 from kinematics.core.elements import RockerPickup, RockerPickupType
 from kinematics.core.enums import (
@@ -95,7 +95,7 @@ def build_macpherson(spec: GeometrySpecBase) -> Suspension:
     """Build one MacPherson strut corner."""
     typed = cast("MacPhersonGeometrySpec", spec)
     _validate_side_signs(typed.hardpoints, typed.side)
-    _check_shim_support(typed.config, MacPhersonSuspension)
+    check_shim_support(typed.config, MacPhersonSuspension)
     return MacPhersonSuspension(
         name=typed.name,
         version=typed.version,
@@ -132,7 +132,7 @@ def _build_multi_link_corner(
     spring = build_corner_spring(spec.spring)
     damper = build_corner_damper(spec.damper)
     _validate_side_signs(spec.hardpoints, spec.side)
-    _check_shim_support(spec.config, MultiLinkSuspension)
+    check_shim_support(spec.config, MultiLinkSuspension)
     return MultiLinkSuspension(
         name=spec.name,
         version=spec.version,
@@ -152,7 +152,7 @@ def build_trailing_arm(spec: GeometrySpecBase) -> Suspension:
     """Build one unsteered semi-trailing-arm corner."""
     typed = cast("TrailingArmGeometrySpec", spec)
     _validate_side_signs(typed.hardpoints, typed.side)
-    _check_shim_support(typed.config, TrailingArmSuspension)
+    check_shim_support(typed.config, TrailingArmSuspension)
     return TrailingArmSuspension(
         name=typed.name,
         version=typed.version,
@@ -436,7 +436,7 @@ def _build_corner(
 ) -> DoubleWishboneSuspension:
     """Build one corner after mechanism-aware point validation."""
     _validate_side_signs(spec.hardpoints, spec.side)
-    _check_shim_support(spec.config, DoubleWishboneSuspension)
+    check_shim_support(spec.config, DoubleWishboneSuspension)
     return DoubleWishboneSuspension(
         name=spec.name,
         version=spec.version,
@@ -467,7 +467,7 @@ def _axle_corner_setups(spec: AxleGeometrySpecBase) -> dict[Side, CornerConfig]:
     left = spec.axle_config.left_setup
     right = spec.axle_config.right_setup
     if right is None:
-        right = _mirror_corner_config(left)
+        right = mirror_corner_config(left)
     return {Side.LEFT: left, Side.RIGHT: right}
 
 
@@ -507,10 +507,7 @@ def _mirror_hardpoints(
     return {point: _mirror_point(position) for point, position in hardpoints.items()}
 
 
-C = TypeVar("C", bound=CornerConfig)
-
-
-def _mirror_corner_config(config: C) -> C:
+def mirror_corner_config(config: CornerConfig) -> CornerConfig:
     """Mirror side-dependent setup geometry for the right corner."""
     if config.camber_shim is None:
         return config
@@ -528,7 +525,7 @@ def _mirror_corner_config(config: C) -> C:
     return config.model_copy(update={"camber_shim": mirrored_shim})
 
 
-def _check_shim_support(
+def check_shim_support(
     config: SuspensionConfig,
     cls: type[CornerSuspension],
 ) -> None:
