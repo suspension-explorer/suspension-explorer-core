@@ -132,6 +132,7 @@ def test_anti_geometry_exposes_force_ratio_and_angle_forms() -> None:
             ),
             road=RoadPlane.horizontal_at(contact),
             side_view_ic=Point3((-500.0, 800.0, 300.0)),
+            contact_center_bump_rate=None,
             wheel_contact_center=contact,
             wheel_center=Point3((0.0, 800.0, 250.0)),
             cg_position=Point3((1250.0, 0.0, 450.0)),

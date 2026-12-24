@@ -18,8 +18,14 @@ drive) to the side-view instant center (SVIC). Its inclination, expressed as
 tan(theta), together with the wheelbase L and CG height above ground h, sets
 the anti percentage.
 
+With motion-derived instant centers, the braking antis instead take the line
+perpendicular to the contact center's own rate in bump. The SVIC lies in the
+plane through the wheel center, so a line to it misses the contact-center motion
+that steer and camber change produce through the lateral offset between the two.
+On a level road the two lines coincide when that offset is zero.
+
 Sign conventions follow the ISO 8855 vehicle-axis orientation (X forward,
-Y left, Z up). Every metric returns None when the SVIC is undefined, a
+Y left, Z up). Every metric returns None when the line it uses is undefined, a
 denominator is within EPS_GEOMETRIC of zero, the CG is not above the road
 plane, or a required configuration field is unset.
 """
@@ -88,6 +94,41 @@ def _cg_height_above_road(ctx: MetricContext) -> float | None:
     return height
 
 
+def _braking_line_slope(ctx: MetricContext) -> float | None:
+    """
+    Slope of the braking reaction line through the wheel contact center.
+
+    The slope is the rise along the road normal per unit run along the road
+    forward direction. Geometric instant centers give the line to the SVIC. The
+    contact center lies on the road plane, so the rise is the SVIC's signed
+    distance to that plane.
+
+    Motion-derived instant centers come with the contact center's bump rate v.
+    The linkage reactions do no work in that motion, so the brake force and the
+    road-normal force they balance combine along a line perpendicular to v, with
+    n the road normal and f road forward:
+
+        slope = -(f . v) / (n . v)
+
+    Returns None if the SVIC is undefined for the geometric line, or if the line
+    is vertical.
+    """
+    rate = ctx.contact_center_bump_rate
+    if rate is not None:
+        normal_rate = float(ctx.road.normal.dot(rate))
+        if abs(normal_rate) < EPS_GEOMETRIC:
+            return None
+        return -float(ctx.road.forward.dot(rate)) / normal_rate
+
+    svic = ctx.side_view_ic
+    if svic is None:
+        return None
+    run = float(ctx.road.forward.dot(svic - ctx.wheel_contact_center))
+    if abs(run) < EPS_GEOMETRIC:
+        return None
+    return ctx.road.signed_distance(svic) / run
+
+
 def calculate_anti_dive_pct(ctx: MetricContext) -> float | None:
     """
     Front-axle anti-dive percentage under braking.
@@ -113,7 +154,7 @@ def calculate_anti_dive_pct(ctx: MetricContext) -> float | None:
         anti_dive_pct = 100 * front_brake_bias * (L / h) * tan_theta
 
     Returns None when the axle is not the front, the front brake bias is unset,
-    the SVIC is undefined, the CG is not above ground, or the run is degenerate.
+    the reaction line is undefined or vertical, or the CG is not above ground.
     """
     config = ctx.config
     if config.axle_position is not AxlePosition.FRONT or (
@@ -121,23 +162,13 @@ def calculate_anti_dive_pct(ctx: MetricContext) -> float | None:
     ):
         return None
 
-    svic = ctx.side_view_ic
-    if svic is None:
-        return None
-    contact_center = ctx.wheel_contact_center
-
-    # Run measured from SVIC to the contact center so tan_theta is positive
-    # when the SVIC sits behind (-X of) it: the anti-dive geometry.
-    run = float(ctx.road.forward.dot(contact_center - svic))
-    if abs(run) < EPS_GEOMETRIC:
-        return None
+    slope = _braking_line_slope(ctx)
     height = _cg_height_above_road(ctx)
-    if height is None:
+    if slope is None or height is None:
         return None
 
-    # The contact center lies on the road plane, so its rise to the SVIC along
-    # the road normal is the SVIC's signed distance to that plane.
-    tan_theta = ctx.road.signed_distance(svic) / run
+    # A line rising rearward (-X) from the front contact center resists dive.
+    tan_theta = -slope
     return 100.0 * config.front_brake_bias * (ctx.wheelbase / height) * tan_theta
 
 
@@ -166,7 +197,7 @@ def calculate_anti_lift_pct(ctx: MetricContext) -> float | None:
         anti_lift_pct = 100 * (1 - front_brake_bias) * (L / h) * tan_theta
 
     Returns None when the axle is not the rear, the front brake bias is unset,
-    the SVIC is undefined, the CG is not above ground, or the run is degenerate.
+    the reaction line is undefined or vertical, or the CG is not above ground.
     """
     config = ctx.config
     if config.axle_position is not AxlePosition.REAR or (
@@ -174,22 +205,14 @@ def calculate_anti_lift_pct(ctx: MetricContext) -> float | None:
     ):
         return None
 
-    svic = ctx.side_view_ic
-    if svic is None:
-        return None
-    contact_center = ctx.wheel_contact_center
-
-    run = float(ctx.road.forward.dot(svic - contact_center))
-    if abs(run) < EPS_GEOMETRIC:
-        return None
+    slope = _braking_line_slope(ctx)
     height = _cg_height_above_road(ctx)
-    if height is None:
+    if slope is None or height is None:
         return None
 
     rear_brake_bias = 1.0 - config.front_brake_bias
-    # The contact center lies on the road plane, so its rise to the SVIC along
-    # the road normal is the SVIC's signed distance to that plane.
-    tan_theta = ctx.road.signed_distance(svic) / run
+    # A line rising forward (+X) from the rear contact center resists lift.
+    tan_theta = slope
     return 100.0 * rear_brake_bias * (ctx.wheelbase / height) * tan_theta
 
 

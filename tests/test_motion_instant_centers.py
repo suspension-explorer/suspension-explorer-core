@@ -34,7 +34,8 @@ from kinematics.core.metrics.catalog import (
 from kinematics.core.metrics.main import AxleMetricRows, MetricRow
 from kinematics.core.metrics.registry import metric_specs_for_suspension
 from kinematics.core.primitives.geometry import Point3, Vector3
-from kinematics.core.primitives.point_ref import Side
+from kinematics.core.primitives.point_ref import PointRef, Side
+from kinematics.core.road import RoadPlane
 from kinematics.core.screw_axis import RigidBodyTwist, fit_rigid_body_twist
 from kinematics.core.suspensions.axle import AxleSuspension
 from kinematics.core.suspensions.base import Suspension
@@ -48,6 +49,13 @@ from kinematics.core.targeting import SweepConfig
 
 TEST_DATA = Path(__file__).parent / "data"
 MOTION_KEYS = {metric.column_name for metric in get_motion_instant_center_metrics()}
+# These follow the contact center's own motion instead of a line to a center.
+BRAKING_KEYS = {
+    "anti_dive_motion",
+    "anti_lift_motion",
+    "braking_anti_ratio_motion",
+    "braking_anti_angle_motion",
+}
 
 
 def _document(filename: str) -> dict:
@@ -123,7 +131,7 @@ def test_front_view_center_is_inboard_for_negative_camber_gain(side_sign):
     twist = _twist(
         (0.0, -side_sign * 0.1, 1.0), (side_sign * 0.001, 0.0, 0.0), wheel_center.data
     )
-    centers = instant_centers_from_twist(twist, wheel_center)
+    centers = instant_centers_from_twist(twist, wheel_center, wheel_center)
     assert centers.side_view is None
     assert centers.front_view is not None
     np.testing.assert_allclose(
@@ -138,24 +146,42 @@ def test_side_view_center_uses_the_wheel_center_rate_not_the_fit_reference():
     reference = np.array([40.0, 740.0, 360.0])
     rotation_rate = np.array([0.0, -1.0 / 1500.0, 0.0])
     twist = _twist(np.cross(rotation_rate, reference - pivot), rotation_rate, reference)
-    centers = instant_centers_from_twist(twist, wheel_center)
+    centers = instant_centers_from_twist(twist, wheel_center, wheel_center)
     assert centers.front_view is None
     assert centers.side_view is not None
     np.testing.assert_allclose(centers.side_view.data, pivot, atol=1e-9)
 
 
+def test_contact_rate_includes_the_lateral_offset_from_the_wheel_center():
+    # Steer change moves an offset contact center along X, camber change along Z.
+    wheel_center = Point3((0.0, 800.0, 300.0))
+    contact_center = Point3((0.0, 810.0, 0.0))
+    twist = _twist((0.0, 0.0, 1.0), (0.002, 0.0, 0.003), wheel_center.data)
+    centers = instant_centers_from_twist(twist, wheel_center, contact_center)
+    np.testing.assert_allclose(
+        centers.contact_center_rate.data, [-0.03, 0.6, 1.02], atol=1e-12
+    )
+
+
 def test_trailing_arm_motion_metrics_equal_the_exact_pivot_axis_metrics():
-    # The arm turns about a fixed pivot, so the geometric family is exact.
+    # The arm turns about a fixed pivot, so its centers are exact. The braking
+    # antis also need the contact center in the plane of the side-view center,
+    # which this geometry has at design only.
     suspension = build_suspension(
         _with_anti_inputs(_document("trailing_arm_coilover_geometry.yaml"), "rear")
     )
     evaluated, rows = _evaluate_corner(suspension, [-30.0, 0.0, 30.0])
     assert not evaluated.diagnostics
-    for row in rows:
+    for travel, row in zip((-30.0, 0.0, 30.0), rows, strict=True):
         assert row["anti_lift"] is not None
         assert row["anti_squat"] is not None
         for key in geometric_instant_center_metric_keys():
-            assert row[f"{key}_motion"] == pytest.approx(row[key], rel=1e-7, abs=1e-7)
+            if travel == 0.0 or f"{key}_motion" not in BRAKING_KEYS:
+                assert row[f"{key}_motion"] == pytest.approx(
+                    row[key], rel=1e-7, abs=1e-7
+                )
+        if travel != 0.0:
+            assert row["anti_lift_motion"] != pytest.approx(row["anti_lift"], abs=0.1)
 
 
 def _aim_track_rod_at_instant_axis(document: dict) -> Suspension:
@@ -231,6 +257,7 @@ def test_raising_the_track_rod_separates_the_centers():
 
 def test_parallel_links_put_both_centers_at_infinity_without_a_warning():
     document = _document("geometry.yaml")
+    _with_anti_inputs(document)
     document["config"].pop("camber_shim", None)
     document["hardpoints"]["trackrod_inboard"]["z"] = document["hardpoints"][
         "trackrod_outboard"
@@ -238,8 +265,15 @@ def test_parallel_links_put_both_centers_at_infinity_without_a_warning():
     suspension = build_suspension(document)
     evaluated, rows = _evaluate_corner(suspension, [0.0])
     centers = _centers(suspension, evaluated.states[0], suspension.side)
-    assert centers == InstantCenters(side_view=None, front_view=None)
-    assert all(rows[0][key] is None for key in MOTION_KEYS)
+    assert centers.side_view is None and centers.front_view is None
+    # The contact center rises straight up, so braking has no anti reaction. Every
+    # other motion metric needs a center.
+    np.testing.assert_allclose(
+        centers.contact_center_rate.data, [0.0, 0.0, 1.0], atol=1e-7
+    )
+    for key in BRAKING_KEYS - {"anti_lift_motion"}:
+        assert rows[0][key] == pytest.approx(0.0, abs=1e-4)
+    assert all(rows[0][key] is None for key in MOTION_KEYS - BRAKING_KEYS)
     assert not evaluated.diagnostics
 
 
@@ -271,8 +305,13 @@ def test_centers_match_finite_wheel_travel(filename):
     }
     twist = fit_rigid_body_twist(state.positions, rates, keys)
     wheel_center = state.get(PointID.WHEEL_CENTER)
-    expected = instant_centers_from_twist(twist, wheel_center)
+    expected = instant_centers_from_twist(
+        twist, wheel_center, state.get(PointID.WHEEL_CONTACT_CENTER)
+    )
     actual = _centers(suspension, state, suspension.side)
+    np.testing.assert_allclose(
+        actual.contact_center_rate.data, expected.contact_center_rate.data, atol=1e-5
+    )
     for name, axis in (("side_view", Axis.X), ("front_view", Axis.Y)):
         expected_center, center = getattr(expected, name), getattr(actual, name)
         assert expected_center is not None and center is not None
@@ -280,6 +319,99 @@ def test_centers_match_finite_wheel_travel(filename):
         assert 1.0 / (center[axis] - wheel_center[axis]) == pytest.approx(
             1.0 / (expected_center[axis] - wheel_center[axis]), rel=1e-3, abs=1e-8
         )
+
+
+def _upright_fixed_contact_rate(suspension, states, side) -> np.ndarray:
+    """Difference the upright-fixed contact point over solved wheel travel.
+
+    The contact point of the middle state is carried to its neighbors by the
+    rigid rotation between upright point positions, without using a twist.
+    """
+    keys = [
+        key
+        for element in suspension.assembly().elements
+        if isinstance(element, UprightElement)
+        for key in element.point_keys
+        if not isinstance(key, PointRef) or key.side is side
+    ]
+    below, state, above = states
+    wheel_center, contact_center = (
+        suspension.resolve_target_key(point, side)
+        for point in (PointID.WHEEL_CENTER, PointID.WHEEL_CONTACT_CENTER)
+    )
+    contact = state.get(contact_center).data
+    start = np.array([state.get(key).data for key in keys])
+    carried = []
+    for neighbor in (below, above):
+        end = np.array([neighbor.get(key).data for key in keys])
+        u, _, vt = np.linalg.svd((start - start.mean(0)).T @ (end - end.mean(0)))
+        handedness = np.diag([1.0, 1.0, np.linalg.det(vt.T @ u.T)])
+        rotation = vt.T @ handedness @ u.T
+        carried.append(rotation @ (contact - start.mean(0)) + end.mean(0))
+    travel = above.get(wheel_center)[Axis.Z] - below.get(wheel_center)[Axis.Z]
+    return (carried[1] - carried[0]) / travel
+
+
+@pytest.mark.parametrize("position", ["front", "rear"])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "geometry.yaml",
+        "macpherson_geometry.yaml",
+        "multi_link_geometry.yaml",
+        "trailing_arm_coilover_geometry.yaml",
+    ],
+)
+def test_braking_antis_follow_the_contact_center_motion(filename, position):
+    document = _with_anti_inputs(_document(filename), position)
+    suspension = build_suspension(document)
+    step, travel = 0.5, -30.0
+    evaluated, rows = _evaluate_corner(
+        suspension, [travel - step, travel, travel + step]
+    )
+    rate = _upright_fixed_contact_rate(suspension, evaluated.states, suspension.side)
+    row = rows[1]
+    # The front reaction line rises rearward to resist dive, the rear one forward.
+    slope = rate[0] / rate[2] if position == "front" else -rate[0] / rate[2]
+    assert suspension.config is not None
+    contact = evaluated.states[1].get(PointID.WHEEL_CONTACT_CENTER)
+    height = suspension.config.cg_position[Axis.Z] - contact[Axis.Z]
+    share = 0.6 if position == "front" else 0.4
+    expected = 100.0 * share * suspension.config.wheelbase / height * slope
+    key = "anti_dive_motion" if position == "front" else "anti_lift_motion"
+    assert row[key] == pytest.approx(expected, rel=1e-3, abs=1e-3)
+
+
+def test_braking_antis_resolve_the_motion_against_the_road_in_roll():
+    axle = build_suspension(
+        _with_anti_inputs(_document("macpherson_axle_geometry.yaml"))
+    )
+    assert isinstance(axle, AxleSuspension)
+    step = 0.5
+    evaluated = solve_evaluated_sweep(
+        axle,
+        _bump_sweep(
+            axle,
+            {Side.LEFT: [30.0 - step, 30.0, 30.0 + step], Side.RIGHT: [-30.0] * 3},
+        ),
+    )
+    row = cast("list[AxleMetricRows]", evaluated.metrics.rows)[1]
+    state = evaluated.states[1]
+    road = RoadPlane.from_axle_contact_centers(
+        state.get(PointRef(Side.LEFT, PointID.WHEEL_CONTACT_CENTER)),
+        state.get(PointRef(Side.RIGHT, PointID.WHEEL_CONTACT_CENTER)),
+    )
+    assert abs(road.normal[Axis.Y]) > 0.03
+    rate = _upright_fixed_contact_rate(axle, evaluated.states, Side.LEFT)
+    # The reaction on a unit rearward brake force that leaves the linkage no work.
+    expected = float(road.forward.data @ rate) / float(road.normal.data @ rate)
+    config = axle.corners[Side.LEFT].config
+    assert config is not None
+    height = road.signed_distance(config.cg_position)
+    expected *= 60.0 * config.wheelbase / height
+    assert row.corners[Side.LEFT]["anti_dive_motion"] == pytest.approx(
+        expected, rel=1e-3
+    )
 
 
 def test_multi_link_front_center_gives_the_exact_camber_gain():

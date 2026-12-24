@@ -26,7 +26,9 @@ All notable changes to this project will be documented in this file.
   center for every suspension type, including multi-link. Each key matches its
   geometric counterpart with a `_motion` suffix, such as `svic_x_motion` and
   `anti_dive_motion`. They follow the solved upright in bump with steering held,
-  so they include the effect of the track rod or toe link.
+  so they include the effect of the track rod or toe link. The motion-derived
+  braking values, such as `anti_dive_motion`, follow the contact center's own
+  motion, so they also include its lateral offset from the wheel center.
 
 ### Breaking changes
 

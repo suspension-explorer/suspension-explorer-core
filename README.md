@@ -627,22 +627,34 @@ in two versions that share the same formulas and sign conventions:
 For the motion version, each wheel center in turn moves along chassis Z while the
 other wheel center's height and the rack stay fixed. The upright's resulting
 rigid-body motion gives the centers, so they include the effect of the track rod
-or toe link. The two versions agree when the geometric construction describes the
-real motion: always for a trailing arm on a fixed pivot, and for a double wishbone
+or toe link. The centers of the two versions agree when the geometric construction
+describes the real motion: always for a trailing arm on a fixed pivot, and for a double wishbone
 or strut when the line of the track rod meets the geometric instant axis.
 Otherwise the track rod turns the upright about its steering axis in bump, and the
 versions differ.
 
 Both versions place the side-view center in the chassis XZ plane through the wheel
 center, and the front-view center in the chassis YZ plane through it. The anti
-percentages run a straight line from the wheel contact center or wheel center to
-that side-view center. They therefore ignore the lateral offset between the
-contact center and the wheel center.
+values start from these reference points:
+
+| Values | Geometric | Motion |
+| --- | --- | --- |
+| Braking: `anti_dive`, `anti_lift`, `braking_anti_ratio`, `braking_anti_angle` | Line from the wheel contact center to the side-view center | Line perpendicular to the motion of the contact center, taken as fixed to the upright |
+| Traction: `anti_squat`, `traction_anti_ratio`, `traction_anti_angle` | Line from the wheel center to the side-view center | Same line, to the motion-derived center |
+
+The two braking lines differ when the contact center is laterally offset from the
+wheel center, for example by camber. Steer and camber change in bump then move the
+contact center in a way that the side-view center does not show. The motion values
+include this effect and match the force balance of a rigid linkage with outboard
+brakes. The geometric values ignore it, as the usual side-view drawing does. A line
+drawn from the contact center to `svic_x_motion` and `svic_z_motion` therefore does
+not reproduce `anti_dive_motion` exactly.
 
 A multi-link upright has no geometric instant centers, so only the motion version
-is reported. Motion values are `None` when the upright does not rotate in that
-view, or when the bump motion cannot be determined. The second case also produces
-a diagnostic.
+is reported. Motion values that need a center are `None` when the upright does not
+rotate in that view. The braking values need none, so they remain defined: parallel,
+level links give 0%. All motion values are `None` when the bump motion cannot be
+determined, which also produces a diagnostic.
 
 ## Solver design
 

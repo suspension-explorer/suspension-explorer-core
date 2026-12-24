@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from kinematics.core.enums import PointID
 from kinematics.core.metrics.steering import SteeringAxis
-from kinematics.core.primitives.geometry import Direction3, Point3
+from kinematics.core.primitives.geometry import Direction3, Point3, Vector3
 from kinematics.core.road import RoadPlane
 from kinematics.core.schema.config import SuspensionConfig
 from kinematics.core.state import SuspensionState
@@ -102,6 +102,16 @@ class MetricContext:
         if self._motion_instant_centers is not None:
             return self._motion_instant_centers.front_view
         return self.suspension.compute_front_view_instant_center(self.state)
+
+    @cached_property
+    def contact_center_bump_rate(self) -> Vector3 | None:
+        """Return the upright-fixed contact-center rate in bump.
+
+        None when the context uses the architecture's geometric instant centers.
+        """
+        if self._motion_instant_centers is None:
+            return None
+        return self._motion_instant_centers.contact_center_rate
 
     @cached_property
     def wheel_center(self) -> Point3:

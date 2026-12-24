@@ -242,6 +242,7 @@ def _anti_context(
             ),
             road=RoadPlane.horizontal_at(wheel_contact_center),
             side_view_ic=Point3([svic_x, 800.0, 300.0]),
+            contact_center_bump_rate=None,
             wheel_contact_center=wheel_contact_center,
             wheel_center=Point3([0.0, 800.0, 300.0]),
             cg_position=Point3([1250.0, 0.0, 450.0]),

@@ -13,6 +13,11 @@ for the side view and chassis YZ for the front view. They coincide when the
 geometric construction describes the real motion: always for a trailing arm on a
 fixed pivot, and for a double wishbone or strut when the line of the track rod
 meets the geometric instant axis.
+
+The rate of the contact center is kept alongside the centers, because the braking
+antis follow the motion of the point where the brake force acts. A line to the
+side-view center cannot give that motion exactly: the center lies in the plane
+through the wheel center, and the contact center is laterally offset from it.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ from kinematics.core.coordinates import (
 from kinematics.core.elements import UprightElement
 from kinematics.core.enums import Axis, PointID, Scope
 from kinematics.core.points.derived.manager import DerivedPointsManager
-from kinematics.core.primitives.geometry import Point3
+from kinematics.core.primitives.geometry import Point3, Vector3
 from kinematics.core.primitives.point_ref import PointKey, PointRef, Side
 from kinematics.core.screw_axis import (
     RigidBodyTwist,
@@ -61,11 +66,15 @@ class InstantCenters:
     """Side-view and front-view centers in chassis coordinates.
 
     A center is None when the upright does not rotate in that view, which puts
-    the center at infinity.
+    the center at infinity. ``contact_center_rate`` is the rate, per unit of wheel
+    travel, of the upright-fixed point at the wheel contact center. It is what the
+    contact patch does with the brake locked, not the migration of the contact
+    center over the tire.
     """
 
     side_view: Point3 | None
     front_view: Point3 | None
+    contact_center_rate: Vector3
 
 
 @dataclass(frozen=True)
@@ -79,6 +88,7 @@ class MotionInstantCenterResult:
 def instant_centers_from_twist(
     twist: RigidBodyTwist,
     wheel_center: Point3,
+    contact_center: Point3,
 ) -> InstantCenters:
     """Locate the zero-velocity points in the wheel-center side and front planes.
 
@@ -104,6 +114,7 @@ def instant_centers_from_twist(
             if abs(roll_rate) > threshold
             else None
         ),
+        contact_center_rate=twist.rate_at(contact_center),
     )
 
 
@@ -124,15 +135,13 @@ def compute_motion_instant_centers(
     if upright_point_keys is None:
         upright_point_keys = _upright_point_keys(suspension)
     sides = tuple(upright_point_keys)
-    wheel_centers = {
-        side: PointRef(side, PointID.WHEEL_CENTER)
-        if suspension.is_axle
-        else PointID.WHEEL_CENTER
-        for side in sides
-    }
+
+    def side_key(point: PointID, side: Side) -> PointKey:
+        return PointRef(side, point) if suspension.is_axle else point
+
     coordinates: list[ScalarCoordinate] = [
         PointCoordinate(
-            point=wheel_centers[side],
+            point=side_key(PointID.WHEEL_CENTER, side),
             direction=CoordinateAxis(Axis.Z),
             scope=Scope.CORNER,
             side=side,
@@ -182,7 +191,11 @@ def compute_motion_instant_centers(
             )
             continue
         results[side] = MotionInstantCenterResult(
-            instant_centers_from_twist(fit.twist, state.get(wheel_centers[side]))
+            instant_centers_from_twist(
+                fit.twist,
+                state.get(side_key(PointID.WHEEL_CENTER, side)),
+                state.get(side_key(PointID.WHEEL_CONTACT_CENTER, side)),
+            )
         )
     return results
 
