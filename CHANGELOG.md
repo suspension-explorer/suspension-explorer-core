@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced sweep analysis time by about 25-45% on the test geometries, with
+  metrics unchanged to within 1e-10. Sweep tangents and steering-response axes
+  now share one constraint null space per solved state, derivative metrics share
+  their seeded dual positions, and three-component cross products avoid NumPy's
+  general-purpose path.
+- Reused the matching solved frame as the setup reference when a sweep already
+  passes through the setup position, instead of solving that position again.
+
 ## [0.10.0] - 2026-10-04
 
 ### Added

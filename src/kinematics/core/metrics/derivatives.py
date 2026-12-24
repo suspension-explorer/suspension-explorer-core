@@ -280,41 +280,49 @@ class DerivativeMetricDefinition:
         """Universal quotient unit derived from scalar semantics."""
         return self.response.unit / self.driver.unit
 
-    def evaluate(self, state: SuspensionState, tangent: TangentField) -> float:
-        """Evaluate along a chassis-space solution-manifold tangent.
-
-        The response and driver retain the reference systems declared by their
-        implementations; no road or world transform is applied here.
-        """
-        positions = _dual_positions(state, tangent)
+    def _evaluate_positions(
+        self,
+        positions: DualPositions,
+        driver_rate: float | None = None,
+    ) -> float:
+        """Evaluate using an already-seeded dual position mapping."""
         response_rate = self.response.evaluate(positions).deriv
-        driver_rate = self.driver.evaluate(positions).deriv
-        if abs(driver_rate) < EPS_GEOMETRIC:
+        resolved_driver_rate = (
+            self.driver.evaluate(positions).deriv
+            if driver_rate is None
+            else driver_rate
+        )
+        if abs(resolved_driver_rate) < EPS_GEOMETRIC:
             raise ValueError("Cannot evaluate derivative for a zero-rate driver")
-        return float(self.scale * response_rate / driver_rate)
+        return float(self.scale * response_rate / resolved_driver_rate)
 
-    def select_tangent(
+    def _select_tangent_with_positions(
         self,
         state: SuspensionState,
         tangents: Sequence[TangentField],
-    ) -> TangentField | None:
-        """Select the matching tangent with the strongest nonzero driver rate."""
+        seeded_positions: dict[int, DualPositions],
+    ) -> tuple[TangentField, DualPositions, float] | None:
+        """Select the strongest matching tangent while reusing seeded dual positions."""
         selector_point = self.driver.selector_point
         if selector_point is None:
             raise ValueError(
                 "Scalar driver requires an explicit driving point for tangent selection"
             )
 
-        strongest: TangentField | None = None
+        strongest: tuple[TangentField, DualPositions, float] | None = None
         strongest_rate = 0.0
         tied = False
-        for tangent in tangents:
+        for index, tangent in enumerate(tangents):
             if tangent.target.coordinate.selector_point != selector_point:
                 continue
-            positions = _dual_positions(state, tangent)
-            driver_rate = abs(self.driver.evaluate(positions).deriv)
+            positions = seeded_positions.get(index)
+            if positions is None:
+                positions = _dual_positions(state, tangent)
+                seeded_positions[index] = positions
+            signed_driver_rate = self.driver.evaluate(positions).deriv
+            driver_rate = abs(signed_driver_rate)
             if driver_rate > strongest_rate + EPS_GEOMETRIC:
-                strongest = tangent
+                strongest = (tangent, positions, signed_driver_rate)
                 strongest_rate = driver_rate
                 tied = False
             elif (
@@ -331,16 +339,48 @@ class DerivativeMetricDefinition:
             )
         return strongest
 
+    def evaluate(self, state: SuspensionState, tangent: TangentField) -> float:
+        """Evaluate along a chassis-space solution-manifold tangent.
+
+        The response and driver retain the reference systems declared by their
+        implementations; no road or world transform is applied here.
+        """
+        positions = _dual_positions(state, tangent)
+        return self._evaluate_positions(positions)
+
+    def select_tangent(
+        self,
+        state: SuspensionState,
+        tangents: Sequence[TangentField],
+    ) -> TangentField | None:
+        """Select the matching tangent with the strongest nonzero driver rate."""
+        selected = self._select_tangent_with_positions(state, tangents, {})
+        return None if selected is None else selected[0]
+
     def evaluate_from_tangents(
         self,
         state: SuspensionState,
         tangents: Sequence[TangentField],
     ) -> float | None:
         """Evaluate in the response and driver's declared reference systems."""
-        tangent = self.select_tangent(state, tangents)
-        if tangent is None:
+        return self._evaluate_from_tangents_cached(state, tangents, {})
+
+    def _evaluate_from_tangents_cached(
+        self,
+        state: SuspensionState,
+        tangents: Sequence[TangentField],
+        seeded_positions: dict[int, DualPositions],
+    ) -> float | None:
+        """Evaluate from tangents while sharing seeded dual positions across metrics."""
+        selected = self._select_tangent_with_positions(
+            state,
+            tangents,
+            seeded_positions,
+        )
+        if selected is None:
             return None
-        return self.evaluate(state, tangent)
+        _tangent, positions, signed_driver_rate = selected
+        return self._evaluate_positions(positions, driver_rate=signed_driver_rate)
 
 
 DerivativeMetricRow = OrderedDict[str, float | None]
@@ -368,13 +408,15 @@ def evaluate_derivative_metrics(
     wheel or local road axes; this dispatcher never introduces world space.
     """
     row: DerivativeMetricRow = OrderedDict()
+    seeded_positions: dict[int, DualPositions] = {}
     for definition in definitions:
         if definition.column_name in row:
             raise ValueError(
                 f"Duplicate derivative metric column: {definition.column_name}"
             )
-        row[definition.column_name] = definition.evaluate_from_tangents(
+        row[definition.column_name] = definition._evaluate_from_tangents_cached(
             state,
             tangents,
+            seeded_positions,
         )
     return row

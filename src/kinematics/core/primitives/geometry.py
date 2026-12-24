@@ -78,6 +78,20 @@ def try_extract_array(x: object) -> np.ndarray | None:
     return data if isinstance(data, np.ndarray) else None
 
 
+def cross3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Compute the 3D cross product of two 3-element arrays directly."""
+    a0, a1, a2 = a.tolist()
+    b0, b1, b2 = b.tolist()
+    return np.array(
+        (
+            a1 * b2 - a2 * b1,
+            a2 * b0 - a0 * b2,
+            a0 * b1 - a1 * b0,
+        ),
+        dtype=np.float64,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Point3
 # ---------------------------------------------------------------------------
@@ -299,7 +313,7 @@ class Vector3:
         """
         Cross product with another vector or direction.
         """
-        return Vector3(np.cross(self.data, other.data))
+        return Vector3.from_trusted(cross3(self.data, other.data))
 
     def norm(self) -> float:
         """
@@ -460,7 +474,7 @@ class Direction3:
         """
         Cross product with another vector or direction.
         """
-        return Vector3(np.cross(self.data, other.data))
+        return Vector3.from_trusted(cross3(self.data, other.data))
 
     def vector(self) -> Vector3:
         """
@@ -570,6 +584,8 @@ def geom_cross(
     """
     a_data = extract_array(a)
     b_data = extract_array(b)
+    if a_data.shape == (3,) and b_data.shape == (3,):
+        return Vector3.from_trusted(cross3(a_data, b_data))
     return Vector3(np.cross(a_data, b_data))
 
 
