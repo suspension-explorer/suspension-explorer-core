@@ -30,7 +30,7 @@ either of these two.
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from kinematics.core.coordinates import validate_sweep_controls
@@ -52,8 +52,13 @@ from kinematics.core.sensitivity import (
     compute_state_tangents,
 )
 from kinematics.core.solver import (
+    GridSolution,
     SolverInfo,
+    SweepStepError,
+    SweepStepFailure,
     convert_targets_to_absolute,
+    grid_root_indices,
+    solve_grid_sweep,
     solve_suspension_sweep,
 )
 from kinematics.core.state import SuspensionState
@@ -83,8 +88,49 @@ def solve_sweep(
 
     Returns:
         Tuple containing the list of solved suspension states and corresponding
-        solver information for each step in the sweep.
+        solver information for each step in the sweep. A grid sweep is returned in
+        canonical row-major order.
+
+    Raises:
+        SweepStepError: If any step, or any grid cell, has no acceptable
+            solution. Use :func:`solve_evaluated_sweep` to keep the solved part
+            of a grid with infeasible cells.
     """
+    if sweep_config.grid is not None:
+        solution = _solve_grid(suspension, sweep_config)
+        if solution.failures:
+            failure = solution.failures[0]
+            raise SweepStepError(
+                f"{len(solution.failures)} of {sweep_config.n_steps} grid cells "
+                f"have no acceptable solution. {failure.message}",
+                failure.solver_info,
+            )
+        return solution.states, solution.solver_stats
+
+    _validate_sweep(suspension, sweep_config)
+    return solve_suspension_sweep(
+        initial_state=suspension.initial_state(),
+        constraints=suspension.constraints(),
+        sweep_config=sweep_config,
+        derived_manager=DerivedPointsManager(suspension.derived_spec()),
+        finalize_state=_ground_closure_finalizer(suspension),
+    )
+
+
+def _solve_grid(suspension: Suspension, sweep_config: SweepConfig) -> GridSolution:
+    """Validate and solve a grid sweep, keeping infeasible cells as failures."""
+    _validate_sweep(suspension, sweep_config)
+    return solve_grid_sweep(
+        initial_state=suspension.initial_state(),
+        constraints=suspension.constraints(),
+        sweep_config=sweep_config,
+        derived_manager=DerivedPointsManager(suspension.derived_spec()),
+        finalize_step=_grid_ground_closure_finalizer(suspension),
+    )
+
+
+def _validate_sweep(suspension: Suspension, sweep_config: SweepConfig) -> None:
+    """Reject targets the suspension cannot drive and uncontrolled actuators."""
     suspension.validate_sweep_targets(
         (
             target
@@ -98,16 +144,6 @@ def solve_sweep(
     validate_sweep_controls(
         sweep_config,
         suspension.required_actuator_coordinates(),
-    )
-    derived_spec = suspension.derived_spec()
-    derived_manager = DerivedPointsManager(derived_spec)
-
-    return solve_suspension_sweep(
-        initial_state=suspension.initial_state(),
-        constraints=suspension.constraints(),
-        sweep_config=sweep_config,
-        derived_manager=derived_manager,
-        finalize_state=_ground_closure_finalizer(suspension),
     )
 
 
@@ -128,6 +164,27 @@ def _ground_closure_finalizer(
         solved_seed = suspension.apply_ground_closure(positions, ground_seed)
         if solved_seed is not None:
             ground_seed = solved_seed
+
+    return finalize
+
+
+def _grid_ground_closure_finalizer(
+    suspension: Suspension,
+) -> Callable[[int, int | None, dict[PointKey, Any]], None]:
+    """Build a ground-closure finalizer seeded from each cell's solved neighbor.
+
+    Every cell seeds its closure from the cell that supplied its first guess, so
+    a multi-root axle closure stays on one continuous branch across the grid.
+    """
+    ground_seeds: dict[int, float] = {}
+
+    def finalize(
+        step: int, seed_step: int | None, positions: dict[PointKey, Any]
+    ) -> None:
+        seed = None if seed_step is None else ground_seeds.get(seed_step)
+        solved_seed = suspension.apply_ground_closure(positions, seed)
+        if solved_seed is not None:
+            ground_seeds[step] = solved_seed
 
     return finalize
 
@@ -157,12 +214,18 @@ class SweepMetricsResult:
 class EvaluatedSweep:
     """
     Lean solved sweep result shared by transport and presentation adapters.
+
+    Per-state sequences are aligned with ``steps``, the sweep step index of each
+    solved state. Only a grid sweep can have ``failures``: cells without an
+    acceptable solution, whose indices are absent from ``steps``.
     """
 
     states: list[SuspensionState]
     solver_stats: list[SolverInfo]
     metrics: SweepMetricsResult
     diagnostics: list[DiagnosticIssue]
+    steps: Sequence[int]
+    failures: list[SweepStepFailure] = field(default_factory=list)
     steering_response_axes: tuple[tuple[SteeringResponseAxisResult, ...], ...] = ()
 
     def __post_init__(self) -> None:
@@ -181,6 +244,11 @@ class EvaluatedSweep:
                 "Evaluated sweep state, solver-stat, and metric counts must match: "
                 f"{lengths[0]} states, {lengths[1]} solver stats, "
                 f"{lengths[2]} metric rows."
+            )
+        if len(self.steps) != len(self.states):
+            raise ValueError(
+                "Evaluated sweep step-index and state counts must match: "
+                f"{len(self.steps)} steps, {len(self.states)} states."
             )
         if len(self.steering_response_axes) != len(self.states):
             raise ValueError(
@@ -380,7 +448,9 @@ def _compute_sweep_metrics_from_tangents(
     )
 
 
-def _derivative_issues(result: SweepMetricsResult) -> list[DiagnosticIssue]:
+def _derivative_issues(
+    result: SweepMetricsResult, steps: Sequence[int]
+) -> list[DiagnosticIssue]:
     """
     Turn tangent-computation health into visible advisory diagnostics.
     """
@@ -405,12 +475,12 @@ def _derivative_issues(result: SweepMetricsResult) -> list[DiagnosticIssue]:
         min_sv = min(infos[step].smallest_singular_value for step in deficient)
         issues.append(
             DiagnosticIssue(
-                step=first,
+                step=steps[first],
                 category=DiagnosticCategory.DERIVATIVES,
                 severity=DiagnosticSeverity.WARNING,
                 message=(
                     f"Tangent system rank-deficient at {len(deficient)} of "
-                    f"{len(infos)} steps (first at step {first}, rank "
+                    f"{len(infos)} steps (first at step {steps[first]}, rank "
                     f"{infos[first].rank}/{infos[first].n_variables}, smallest "
                     f"singular value {min_sv:.3g}); derivative values may not "
                     "be unique."
@@ -423,13 +493,14 @@ def _derivative_issues(result: SweepMetricsResult) -> list[DiagnosticIssue]:
 
 def _steering_axis_issues(
     per_frame: tuple[tuple[SteeringResponseAxisResult, ...], ...],
+    steps: Sequence[int],
 ) -> list[DiagnosticIssue]:
     """Summarize unavailable instantaneous axes without flooding diagnostics."""
     grouped: dict[
         tuple[SteeringResponseStatus, ScrewAxisStatus | None],
         list[tuple[int, SteeringResponseAxisResult]],
     ] = {}
-    for step, results in enumerate(per_frame):
+    for step, results in zip(steps, per_frame, strict=True):
         for result in results:
             if result.status is SteeringResponseStatus.VALID:
                 continue
@@ -467,6 +538,39 @@ def _steering_axis_issues(
     return issues
 
 
+def _failure_issues(
+    failures: Sequence[SweepStepFailure], n_steps: int
+) -> list[DiagnosticIssue]:
+    """Summarize grid cells without a solution in one diagnostic."""
+    if not failures:
+        return []
+    first = failures[0]
+    return [
+        DiagnosticIssue(
+            step=first.step,
+            category=DiagnosticCategory.CONVERGENCE,
+            severity=DiagnosticSeverity.WARNING,
+            message=(
+                f"{len(failures)} of {n_steps} grid cells have no acceptable "
+                f"solution and are left empty. First failure: {first.message}"
+            ),
+            value=first.solver_info.max_residual,
+        )
+    ]
+
+
+def _select_steps(sweep_config: SweepConfig, steps: Sequence[int]) -> SweepConfig:
+    """Return the ungridded sweep formed by a subset of steps."""
+    return SweepConfig(
+        [
+            [target_sweep[step] for step in steps]
+            for target_sweep in sweep_config.target_sweeps
+        ],
+        hold=sweep_config.hold,
+        suspension_hold_id=sweep_config.suspension_hold_id,
+    )
+
+
 def evaluate_solved_sweep(
     suspension: Suspension,
     sweep_config: SweepConfig,
@@ -482,7 +586,8 @@ def evaluate_solved_sweep(
     mutated. The returned :class:`EvaluatedSweep` holds the finalized copies.
     Seeds thread exactly as they do during solving: the first state recovers
     its seed from its stored contact-center values and each solved root seeds the
-    next state, so already-finalized states reproduce their stored values.
+    next state, so already-finalized states reproduce their stored values. A grid
+    sweep requires one state per cell, in canonical row-major order.
     """
     if len(states) != len(solver_stats):
         raise ValueError(
@@ -490,16 +595,47 @@ def evaluate_solved_sweep(
             f"{len(states)} states, {len(solver_stats)} solver stats."
         )
 
-    finalize = _ground_closure_finalizer(suspension)
-    finalized_states = []
-    for state in states:
-        finalized = state.copy()
-        finalize(finalized.positions)
-        finalized_states.append(finalized)
+    finalized_states = [state.copy() for state in states]
+    if sweep_config.grid is None:
+        finalize = _ground_closure_finalizer(suspension)
+        for state in finalized_states:
+            finalize(state.positions)
+    else:
+        _finalize_grid_states(suspension, sweep_config, finalized_states)
 
     return _evaluate_finalized_sweep(
-        suspension, sweep_config, finalized_states, solver_stats
+        suspension,
+        sweep_config,
+        finalized_states,
+        solver_stats,
+        steps=range(len(states)),
     )
+
+
+def _finalize_grid_states(
+    suspension: Suspension,
+    sweep_config: SweepConfig,
+    states: list[SuspensionState],
+) -> None:
+    """Apply the ground closure in place, following the grid's solve order."""
+    grid = sweep_config.grid
+    if grid is None or len(states) != grid.n_steps:
+        raise ValueError(
+            f"Solved state count ({len(states)}) must match the sweep grid size."
+        )
+    initial_state = suspension.initial_state()
+    sweep_targets = [
+        convert_targets_to_absolute(
+            [sweep[step] for sweep in sweep_config.target_sweeps], initial_state
+        )
+        for step in range(grid.n_steps)
+    ]
+    root_indices = grid_root_indices(
+        grid, sweep_targets, initial_state, len(sweep_config.target_sweeps)
+    )
+    finalize_step = _grid_ground_closure_finalizer(suspension)
+    for step, parent_step in grid.solve_order_and_parents(root_indices):
+        finalize_step(step, parent_step, states[step].positions)
 
 
 def _evaluate_finalized_sweep(
@@ -507,18 +643,23 @@ def _evaluate_finalized_sweep(
     sweep_config: SweepConfig,
     states: list[SuspensionState],
     solver_stats: list[SolverInfo],
+    *,
+    steps: Sequence[int],
+    failures: Sequence[SweepStepFailure] = (),
 ) -> EvaluatedSweep:
     """
     Evaluate states that are already finalized at the solver accept boundary.
 
     :func:`solve_evaluated_sweep` comes here directly so the sweep is closed
     exactly once, at solving time; only externally supplied states pay the
-    copy-and-finalize pass in :func:`evaluate_solved_sweep`.
+    copy-and-finalize pass in :func:`evaluate_solved_sweep`. ``steps`` gives the
+    sweep step index of each state; it skips the grid cells in ``failures``.
     """
     constraint_spaces = _shared_constraint_tangent_spaces(suspension, states)
+    solved_config = _select_steps(sweep_config, steps) if failures else sweep_config
     tangents, derivative_error = _compute_sweep_tangents_safely(
         suspension,
-        sweep_config,
+        solved_config,
         states,
         constraint_tangent_spaces=constraint_spaces,
     )
@@ -536,7 +677,15 @@ def _evaluate_finalized_sweep(
         steering_response_axes,
     )
     try:
-        diagnostics = list(diagnose_sweep(suspension, states, solver_stats).issues)
+        diagnostics = list(
+            diagnose_sweep(
+                suspension,
+                states,
+                solver_stats,
+                steps=steps,
+                grid=sweep_config.grid,
+            ).issues
+        )
     except Exception as error:
         diagnostics = [
             DiagnosticIssue(
@@ -550,13 +699,16 @@ def _evaluate_finalized_sweep(
                 value=None,
             )
         ]
-    diagnostics.extend(_derivative_issues(metrics))
-    diagnostics.extend(_steering_axis_issues(steering_response_axes))
+    diagnostics.extend(_failure_issues(failures, sweep_config.n_steps))
+    diagnostics.extend(_derivative_issues(metrics, steps))
+    diagnostics.extend(_steering_axis_issues(steering_response_axes, steps))
     return EvaluatedSweep(
         states=states,
         solver_stats=solver_stats,
         metrics=metrics,
         diagnostics=diagnostics,
+        steps=steps,
+        failures=list(failures),
         steering_response_axes=steering_response_axes,
     )
 
@@ -570,11 +722,25 @@ def solve_evaluated_sweep(
 
     States from :func:`solve_sweep` are finalized at the solver's accept
     boundary, so they are evaluated directly without a second closure pass.
+
+    A grid sweep keeps its solved cells when others are infeasible, and reports
+    the rest in :attr:`EvaluatedSweep.failures`.
     """
+    if sweep_config.grid is not None:
+        solution = _solve_grid(suspension, sweep_config)
+        return _evaluate_finalized_sweep(
+            suspension,
+            sweep_config,
+            solution.states,
+            solution.solver_stats,
+            steps=solution.steps,
+            failures=solution.failures,
+        )
     states, solver_stats = solve_sweep(suspension, sweep_config)
     return _evaluate_finalized_sweep(
         suspension,
         sweep_config,
         states,
         solver_stats,
+        steps=range(len(states)),
     )

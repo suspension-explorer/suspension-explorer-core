@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
@@ -25,6 +27,175 @@ def _empty_coordinate_hold() -> CoordinateHold:
     return CoordinateHold()
 
 
+@dataclass(frozen=True)
+class SweepGridAxis:
+    """Metadata describing one axis of a structured multi-dimensional sweep grid."""
+
+    name: str
+    size: int
+    parameter_indices: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("Sweep grid axis name must not be empty.")
+        if self.size < 1:
+            raise ValueError(
+                f"Sweep grid axis '{self.name}' size must be >= 1, got {self.size}."
+            )
+        if not self.parameter_indices:
+            raise ValueError(
+                f"Sweep grid axis '{self.name}' must reference at least one parameter."
+            )
+        if any(index < 0 for index in self.parameter_indices):
+            raise ValueError(
+                f"Sweep grid axis '{self.name}' parameter indices must be non-negative."
+            )
+        if len(set(self.parameter_indices)) != len(self.parameter_indices):
+            raise ValueError(
+                f"Sweep grid axis '{self.name}' contains duplicate parameter indices."
+            )
+
+
+@dataclass(frozen=True)
+class SweepGrid:
+    """Canonical row-major grid structure over a flattened sweep."""
+
+    axes: tuple[SweepGridAxis, ...]
+
+    def __post_init__(self) -> None:
+        if not self.axes:
+            raise ValueError("Sweep grid requires at least one axis.")
+        seen_names: set[str] = set()
+        seen_params: set[int] = set()
+        for axis in self.axes:
+            if axis.name in seen_names:
+                raise ValueError(f"Duplicate sweep grid axis name '{axis.name}'.")
+            seen_names.add(axis.name)
+            overlap = seen_params.intersection(axis.parameter_indices)
+            if overlap:
+                raise ValueError(
+                    f"Parameter index {sorted(overlap)[0]} belongs to multiple "
+                    "sweep grid axes."
+                )
+            seen_params.update(axis.parameter_indices)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Axis sizes in canonical row-major order."""
+        return tuple(axis.size for axis in self.axes)
+
+    @property
+    def axis_names(self) -> tuple[str, ...]:
+        """Ordered axis names matching :attr:`shape`."""
+        return tuple(axis.name for axis in self.axes)
+
+    @property
+    def n_steps(self) -> int:
+        """Total number of cells in the Cartesian grid."""
+        return math.prod(self.shape)
+
+    def _strides(self) -> tuple[int, ...]:
+        """Row-major flat-index strides per axis."""
+        strides = [1] * len(self.shape)
+        stride = 1
+        for axis_index in range(len(self.shape) - 1, -1, -1):
+            strides[axis_index] = stride
+            stride *= self.shape[axis_index]
+        return tuple(strides)
+
+    def step_indices(self, step: int) -> tuple[int, ...]:
+        """Convert a canonical row-major flat step index to per-axis indices."""
+        if step < 0 or step >= self.n_steps:
+            raise IndexError(
+                f"Step index {step} is out of range for grid of size {self.n_steps}."
+            )
+        coords: list[int] = []
+        remainder = step
+        for stride in self._strides():
+            coord, remainder = divmod(remainder, stride)
+            coords.append(coord)
+        return tuple(coords)
+
+    def flat_index(self, indices: Sequence[int]) -> int:
+        """Convert per-axis grid coordinates to a canonical row-major flat index."""
+        if len(indices) != len(self.shape):
+            raise ValueError(
+                f"Expected {len(self.shape)} grid indices, got {len(indices)}."
+            )
+        index = 0
+        for axis_index, (coord, size, stride) in enumerate(
+            zip(indices, self.shape, self._strides(), strict=True)
+        ):
+            if coord < 0 or coord >= size:
+                raise IndexError(
+                    f"Grid index {coord} out of range for axis {axis_index} "
+                    f"(size {size})."
+                )
+            index += coord * stride
+        return index
+
+    def axis_edges(self, axis_index: int) -> list[tuple[int, int]]:
+        """Return adjacent flat step pairs ``(a, b)`` advancing by +1 on one axis."""
+        if axis_index < 0 or axis_index >= len(self.shape):
+            raise IndexError(
+                f"Axis index {axis_index} out of range for {len(self.shape)}D grid."
+            )
+        axis_size = self.shape[axis_index]
+        if axis_size < 2:
+            return []
+        stride = self._strides()[axis_index]
+        edges: list[tuple[int, int]] = []
+        for step in range(self.n_steps):
+            if self.step_indices(step)[axis_index] + 1 < axis_size:
+                edges.append((step, step + stride))
+        return edges
+
+    def solve_order_and_parents(
+        self,
+        root_indices: Sequence[int] | None = None,
+    ) -> list[tuple[int, int | None]]:
+        """Build a spanning-tree traversal order over the grid for warm-start solving.
+
+        Starts at ``root_indices`` (defaulting to the origin ``(0, ..., 0)``) and
+        expands outward along each axis via breadth-first search so every cell
+        after the root is warm-started from an adjacent grid neighbor at
+        Manhattan distance 1.
+        """
+        if root_indices is None:
+            root_coords = (0,) * len(self.shape)
+        else:
+            root_coords = tuple(int(coord) for coord in root_indices)
+
+        root_step = self.flat_index(root_coords)
+        strides = self._strides()
+        visited = [False] * self.n_steps
+        visited[root_step] = True
+
+        order: list[tuple[int, int | None]] = [(root_step, None)]
+        queue: deque[tuple[int, tuple[int, ...]]] = deque([(root_step, root_coords)])
+
+        while queue:
+            parent_step, parent_coords = queue.popleft()
+            for axis_index, size in enumerate(self.shape):
+                coord = parent_coords[axis_index]
+                stride = strides[axis_index]
+                for delta in (1, -1):
+                    next_coord = coord + delta
+                    if 0 <= next_coord < size:
+                        next_step = parent_step + delta * stride
+                        if not visited[next_step]:
+                            visited[next_step] = True
+                            next_coords = (
+                                *parent_coords[:axis_index],
+                                next_coord,
+                                *parent_coords[axis_index + 1 :],
+                            )
+                            order.append((next_step, parent_step))
+                            queue.append((next_step, next_coords))
+
+        return order
+
+
 @dataclass
 class SweepConfig:
     """Configuration for corresponding steps across scalar target dimensions."""
@@ -32,11 +203,16 @@ class SweepConfig:
     target_sweeps: Sequence[Sequence[CoordinateTarget]]
     hold: CoordinateHold = field(default_factory=_empty_coordinate_hold)
     suspension_hold_id: str = "layout_default"
+    grid: SweepGrid | None = None
 
     def __post_init__(self) -> None:
         if not self.suspension_hold_id.strip():
             raise ValueError("Suspension-hold ID must not be empty")
         if not self.target_sweeps:
+            if self.grid is not None:
+                raise ValueError(
+                    "Sweep grid requires at least one swept target dimension."
+                )
             return
 
         lengths = [len(sweep) for sweep in self.target_sweeps]
@@ -44,6 +220,24 @@ class SweepConfig:
             raise ValueError(
                 f"All sweep dimensions must have the same length. Got: {lengths}"
             )
+
+        if self.grid is not None:
+            if self.grid.n_steps != lengths[0]:
+                raise ValueError(
+                    f"Sweep grid expects {self.grid.n_steps} steps "
+                    f"(shape {self.grid.shape}), but target sweeps have "
+                    f"{lengths[0]} steps."
+                )
+            assigned_indices = {
+                index for axis in self.grid.axes for index in axis.parameter_indices
+            }
+            expected_indices = set(range(len(self.target_sweeps)))
+            if assigned_indices != expected_indices:
+                raise ValueError(
+                    "Sweep grid parameter indices must partition all target sweep "
+                    f"dimensions (expected {sorted(expected_indices)}, "
+                    f"got {sorted(assigned_indices)})."
+                )
 
         for step_index in range(lengths[0]):
             coordinates = [

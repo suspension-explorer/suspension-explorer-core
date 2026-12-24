@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import acos, degrees, radians
 from typing import TYPE_CHECKING, Any
@@ -223,6 +223,7 @@ class ArbNone:
         self,
         axle: AxleSuspension,
         states: list[SuspensionState],
+        steps: Sequence[int],
     ) -> list[DiagnosticIssue]:
         """Add no anti-roll diagnostics."""
         return []
@@ -495,13 +496,14 @@ class ArbUBar:
         self,
         axle: AxleSuspension,
         states: list[SuspensionState],
+        steps: Sequence[int],
     ) -> list[DiagnosticIssue]:
         """Report U-bar branch inversions and approaching linkage toggles."""
         issues: list[DiagnosticIssue] = []
         design = axle.initial_state()
         for side in (Side.LEFT, Side.RIGHT):
             design_sign = np.sign(calculate_arb_branch_volume(design, side))
-            for step, state in enumerate(states):
+            for step, state in zip(steps, states, strict=True):
                 triple = calculate_arb_branch_volume(state, side)
                 margin = calculate_arb_chirality_margin(state, side)
                 if abs(margin) <= EPS_GEOMETRIC:
@@ -873,6 +875,7 @@ class ArbTBar:
         self,
         axle: AxleSuspension,
         states: list[SuspensionState],
+        steps: Sequence[int],
     ) -> list[DiagnosticIssue]:
         """Return no T-bar-specific diagnostics yet."""
         return []

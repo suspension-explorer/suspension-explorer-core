@@ -50,7 +50,11 @@ from kinematics.core.presentation import (
 from kinematics.core.primitives.constants import SOLVE_ACCEPT_RESIDUAL
 from kinematics.core.primitives.point_ref import PointRef, Side, point_key_name
 from kinematics.core.screw_axis import ScrewAxisStatus
-from kinematics.core.solver import SolverInfo, convert_targets_to_absolute
+from kinematics.core.solver import (
+    SolverInfo,
+    SweepStepFailure,
+    convert_targets_to_absolute,
+)
 from kinematics.core.state import SuspensionState
 from kinematics.core.steering_axis import (
     SteeringResponseAxisResult,
@@ -64,7 +68,7 @@ from kinematics.core.sweep import (
     solve_evaluated_sweep,
     solve_sweep,
 )
-from kinematics.core.targeting import SweepConfig
+from kinematics.core.targeting import SweepConfig, SweepGrid
 
 if TYPE_CHECKING:
     from kinematics.core.steering_response import (
@@ -173,8 +177,29 @@ class AnalyzedSteeringResponseAxis:
 
 
 @dataclass(frozen=True)
+class SweepGridAxisInfo:
+    """Transport-safe metadata for one axis of a structured grid sweep."""
+
+    name: str
+    size: int
+    parameter_indices: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class SweepGridInfo:
+    """Transport-safe grid layout for a multi-dimensional sweep analysis."""
+
+    shape: tuple[int, ...]
+    axes: tuple[SweepGridAxisInfo, ...]
+
+
+@dataclass(frozen=True)
 class AnalyzedFrame:
-    """One solved and analyzed sweep step."""
+    """One analyzed sweep step.
+
+    A grid cell the mechanism cannot reach keeps its frame, with
+    ``solver.converged`` false and no positions, metrics, or axes.
+    """
 
     index: int
     positions: Positions
@@ -183,6 +208,7 @@ class AnalyzedFrame:
     world_space: WorldSpace | None
     solver: SolverInfo
     steering_response_axes: tuple[AnalyzedSteeringResponseAxis, ...] = ()
+    grid_indices: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -227,11 +253,29 @@ class SweepAnalysis:
     wheel_references: list[WheelReferences]
     diagnostics: list[DiagnosticIssue]
     frames: list[AnalyzedFrame] = field(default_factory=list)
+    grid: SweepGridInfo | None = None
 
     @property
     def steps(self) -> int:
         """Return the number of solved frames."""
         return len(self.frames)
+
+
+def _sweep_grid_info(grid: SweepGrid | None) -> SweepGridInfo | None:
+    """Convert internal grid metadata to transport-safe analysis info."""
+    if grid is None:
+        return None
+    return SweepGridInfo(
+        shape=grid.shape,
+        axes=tuple(
+            SweepGridAxisInfo(
+                name=axis.name,
+                size=axis.size,
+                parameter_indices=axis.parameter_indices,
+            )
+            for axis in grid.axes
+        ),
+    )
 
 
 def _suspension_info(suspension: Suspension) -> SuspensionInfo:
@@ -311,10 +355,15 @@ def _suspension_hold_catalog_info(
 def sweep_parameters(
     sweep_config: SweepConfig,
     states: Sequence[SuspensionState] | None = None,
+    failures: Sequence[SweepStepFailure] = (),
 ) -> list[SweepParameter]:
-    """Describe every scalar dimension and its authored or measured values."""
+    """Describe every scalar dimension and its authored or measured values.
+
+    Unsolved grid cells in ``failures`` have nothing to measure, so their entries
+    are the requested absolute values.
+    """
     parameters: list[SweepParameter] = []
-    for dimension in sweep_config.target_sweeps:
+    for dimension_index, dimension in enumerate(sweep_config.target_sweeps):
         if not dimension:
             continue
         target = dimension[0]
@@ -323,6 +372,9 @@ def sweep_parameters(
             if states is not None
             else [float(item.value) for item in dimension]
         )
+        # Failures are ordered by step, so each insertion lands at its own index.
+        for failure in failures:
+            values.insert(failure.step, float(failure.targets[dimension_index].value))
         coordinate = target.coordinate
         parameters.append(
             SweepParameter(
@@ -603,14 +655,13 @@ def analyze_evaluated_sweep(
     assembly = suspension.assembly()
 
     frames: list[AnalyzedFrame] = []
-    for index, (state, info, row, steering_axes) in enumerate(
-        zip(
-            evaluated.states,
-            evaluated.solver_stats,
-            evaluated.metrics.rows,
-            evaluated.steering_response_axes,
-            strict=True,
-        )
+    for index, state, info, row, steering_axes in zip(
+        evaluated.steps,
+        evaluated.states,
+        evaluated.solver_stats,
+        evaluated.metrics.rows,
+        evaluated.steering_response_axes,
+        strict=True,
     ):
         metrics, corner_metrics = _split_metric_rows(row)
         frames.append(
@@ -631,7 +682,31 @@ def analyze_evaluated_sweep(
                 steering_response_axes=tuple(
                     _analyzed_steering_response_axis(result) for result in steering_axes
                 ),
+                grid_indices=(
+                    sweep_config.grid.step_indices(index)
+                    if sweep_config.grid is not None
+                    else None
+                ),
             )
+        )
+
+    # Failures are ordered by step, so each insertion keeps frames[i].index == i.
+    for failure in evaluated.failures:
+        frames.insert(
+            failure.step,
+            AnalyzedFrame(
+                index=failure.step,
+                positions={},
+                metrics=OrderedDict(),
+                corner_metrics={},
+                world_space=None,
+                solver=failure.solver_info,
+                grid_indices=(
+                    sweep_config.grid.step_indices(failure.step)
+                    if sweep_config.grid is not None
+                    else None
+                ),
+            ),
         )
 
     metric_keys: list[str] = []
@@ -676,13 +751,16 @@ def analyze_evaluated_sweep(
             display_keys,
             metric_specs_for_suspension(suspension),
         ),
-        sweep_parameters=sweep_parameters(sweep_config, evaluated.states),
+        sweep_parameters=sweep_parameters(
+            sweep_config, evaluated.states, evaluated.failures
+        ),
         references=references,
         wheel=wheel_dimensions(suspension.config),
         elements=named_element_paths(assembly),
         wheel_references=wheel_references(assembly),
         diagnostics=diagnostics,
         frames=frames,
+        grid=_sweep_grid_info(sweep_config.grid),
     )
 
 

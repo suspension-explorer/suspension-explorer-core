@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added Cartesian grid sweeps. A sweep file can declare named `axes`, each with
+  one or more paired targets, plus top-level `holds`; the solver evaluates every
+  combination and starts each cell from an adjacent solved cell. Continuity
+  diagnostics compare grid neighbors rather than consecutive rows.
+- Kept the solved part of a grid when some cells are out of reach. Each such cell
+  has `solver_converged` false, its requested target values, and empty results,
+  and one diagnostic counts them.
+- Added `grid_<axis>_index` columns and grid shape metadata to CSV and Parquet
+  exports of grid sweeps, and `SweepAnalysis.grid` and
+  `AnalyzedFrame.grid_indices` to the analysis API.
+
+### Breaking changes
+
+- `Suspension.topology_diagnostics()` now also takes the sweep step index of each
+  state, and `EvaluatedSweep` requires `steps`.
+
 ### Changed
 
 - Reduced sweep analysis time by about 25-45% on the test geometries, with

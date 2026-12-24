@@ -18,6 +18,11 @@ class StandardColumn(Enum):
     SOLVER_MAX_RESIDUAL = "solver_max_residual"
 
 
+def grid_index_column_name(axis_name: str) -> str:
+    """Return the deterministic grid-index export column name for an axis."""
+    return f"grid_{axis_name}_index"
+
+
 def flatten_positions(
     positions: Mapping[PointKey, object],
     output_points: Sequence[PointKey],
