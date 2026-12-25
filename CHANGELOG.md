@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
 ### Added
 
 - Added `solve_corner_shim_setup()` and `solve_axle_shim_setup()`, which find the
