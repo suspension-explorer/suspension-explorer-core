@@ -76,6 +76,7 @@ from kinematics.core.targeting import (
 
 if TYPE_CHECKING:
     from kinematics.core.diagnostics import DiagnosticIssue
+    from kinematics.core.instant_centers import MotionInstantCenterResult
     from kinematics.core.metrics.derivatives import DerivativeMetricDefinition
     from kinematics.core.metrics.registry import MetricSpec
     from kinematics.core.sensitivity import TangentField
@@ -601,6 +602,13 @@ class AxleSuspension(Suspension):
         }
         return SuspensionState(positions, free_points)
 
+    @property
+    def has_geometric_instant_centers(self) -> bool:
+        """Whether both corners define geometric instant centers."""
+        return all(
+            corner.HAS_GEOMETRIC_INSTANT_CENTERS for corner in self.corners.values()
+        )
+
     @override
     def compute_side_view_instant_center(self, state: SuspensionState) -> Point3 | None:
         """Reject axle-level use of a per-corner construction."""
@@ -638,6 +646,7 @@ class AxleSuspension(Suspension):
         state: SuspensionState,
         tangents: Sequence[TangentField] | None = None,
         steering_response_axes: Sequence[SteeringResponseAxisResult] | None = None,
+        motion_instant_centers: Mapping[Side, MotionInstantCenterResult] | None = None,
     ) -> AxleMetricRows:
         """Compute structural corner and axle-level metric rows."""
         if self.config is None:
@@ -648,6 +657,7 @@ class AxleSuspension(Suspension):
             self.config,
             tangents,
             steering_response_axes,
+            motion_instant_centers,
         )
 
     @override

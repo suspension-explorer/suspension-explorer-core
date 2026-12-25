@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from math import atan2, degrees, hypot, radians, tan
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from kinematics.core.primitives.point_ref import PointRef, Side
 from kinematics.core.road import RoadPlane
 
 if TYPE_CHECKING:
+    from kinematics.core.instant_centers import InstantCenters
     from kinematics.core.metrics.main import MetricRow
     from kinematics.core.state import SuspensionState
     from kinematics.core.suspensions.axle import AxleSuspension
@@ -25,6 +27,7 @@ def append_axle_state_metrics(
     axle: AxleSuspension,
     road: RoadPlane,
     design_road: RoadPlane | None,
+    motion_instant_centers: Mapping[Side, InstantCenters | None],
 ) -> None:
     """Append axle metrics using their declared chassis or road references.
 
@@ -42,9 +45,11 @@ def append_axle_state_metrics(
     that name is deliberately not used for arbitrary solved axle states.
 
     Roll-center coordinates and rack displacement are reported in chassis
-    space. The road datum follows the ISO 8855 local or equivalent road-plane
-    concept and is expressed in chassis coordinates. None of these metrics uses
-    world space or inferred longitudinal pitch.
+    space. ``roll_center_*_motion`` repeats the construction with the
+    motion-derived front-view instant centers. The road datum follows the ISO
+    8855 local or equivalent road-plane concept and is expressed in chassis
+    coordinates. None of these metrics uses world space or inferred
+    longitudinal pitch.
     """
     wheel_delta_z: dict[Side, float] = {}
     wheel_centers: dict[Side, Point3] = {}
@@ -105,9 +110,23 @@ def append_axle_state_metrics(
         design_contact_separation,
     )
 
-    roll_center_y, roll_center_z = _roll_center(state, axle)
-    row["roll_center_y"] = roll_center_y
-    row["roll_center_z"] = roll_center_z
+    if axle.has_geometric_instant_centers:
+        row["roll_center_y"], row["roll_center_z"] = _roll_center(
+            contact_centers,
+            {
+                side: corner.compute_front_view_instant_center(
+                    axle.corner_state(state, side)
+                )
+                for side, corner in axle.corners.items()
+            },
+        )
+    row["roll_center_y_motion"], row["roll_center_z_motion"] = _roll_center(
+        contact_centers,
+        {
+            side: None if centers is None else centers.front_view
+            for side, centers in motion_instant_centers.items()
+        },
+    )
 
     # Rack displacement is measured on the left corner rack attachment; the rack
     # coupling makes the right corner move identically.
@@ -187,8 +206,8 @@ def _ackermann_from_angles(
 
 
 def _roll_center(
-    state: SuspensionState,
-    axle: AxleSuspension,
+    contact_centers: Mapping[Side, Point3],
+    front_view_centers: Mapping[Side, Point3 | None],
 ) -> tuple[float | None, float | None]:
     """Return the left/right contact-to-FVIC intersection in chassis YZ.
 
@@ -198,11 +217,10 @@ def _roll_center(
     """
     lines: list[tuple[float, float, float, float]] = []
     for side in (Side.LEFT, Side.RIGHT):
-        corner_state = axle.corner_state(state, side)
-        fvic = axle.corners[side].compute_front_view_instant_center(corner_state)
+        fvic = front_view_centers[side]
         if fvic is None:
             return None, None
-        contact_center = corner_state.get(PointID.WHEEL_CONTACT_CENTER)
+        contact_center = contact_centers[side]
         contact_y = float(contact_center[Axis.Y])
         contact_z = float(contact_center[Axis.Z])
         lines.append(

@@ -112,6 +112,21 @@ class RigidBodyTwist:
         """Whether a full-rank, finite twist was recovered."""
         return self.status is ScrewAxisStatus.VALID
 
+    def rate_at(self, point: Point3) -> Vector3:
+        """Return the rate of a point fixed to the body.
+
+        Raises:
+            ValueError: If the fit did not recover a twist.
+        """
+        if (
+            self.reference_point is None
+            or self.reference_point_rate is None
+            or self.rotation_rate_vector is None
+        ):
+            raise ValueError("A point rate requires a valid rigid-body twist.")
+        offset = point - self.reference_point
+        return self.reference_point_rate + self.rotation_rate_vector.cross(offset)
+
 
 @dataclass(frozen=True)
 class InstantaneousScrewAxis:

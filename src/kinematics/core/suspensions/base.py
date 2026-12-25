@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -40,6 +40,7 @@ from kinematics.core.state import SuspensionState
 
 if TYPE_CHECKING:
     from kinematics.core.diagnostics import DiagnosticIssue
+    from kinematics.core.instant_centers import MotionInstantCenterResult
     from kinematics.core.metrics.derivatives import DerivativeMetricDefinition
     from kinematics.core.metrics.main import AxleMetricRows, MetricRow
     from kinematics.core.metrics.registry import MetricSpec
@@ -290,6 +291,7 @@ class Suspension(ABC):
         state: SuspensionState,
         tangents: Sequence[TangentField] | None = None,
         steering_response_axes: Sequence[SteeringResponseAxisResult] | None = None,
+        motion_instant_centers: Mapping[Side, MotionInstantCenterResult] | None = None,
     ) -> MetricRow | AxleMetricRows:
         """Compute metric output for one solved state."""
         ...

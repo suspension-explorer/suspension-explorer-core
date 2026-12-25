@@ -124,14 +124,18 @@ def test_coilover_sweep_emits_corner_derivative_metrics() -> None:
             suspension.config,
         )
         # Physical state metrics remain identical without tangents. Virtual
-        # steering metrics are state values too, but require the rack tangent
-        # and are therefore populated only by the high-level sweep path.
+        # steering metrics and motion-derived instant centers are state values
+        # too, but require a tangent solve and are therefore populated only by
+        # the high-level sweep path.
         for key, value in non_derivative.items():
             if key.endswith("_virtual"):
                 assert value is None
                 assert row[key] is not None
+            elif key.endswith("_motion"):
+                assert value is None
             else:
                 assert row[key] == value
+        assert row["svic_x_motion"] is not None
 
     midpoint = len(states) // 2
     midpoint_targets = [target_sweep[midpoint] for target_sweep in sweep.target_sweeps]
@@ -238,6 +242,7 @@ def _anti_context(
             ),
             road=RoadPlane.horizontal_at(wheel_contact_center),
             side_view_ic=Point3([svic_x, 800.0, 300.0]),
+            contact_center_bump_rate=None,
             wheel_contact_center=wheel_contact_center,
             wheel_center=Point3([0.0, 800.0, 300.0]),
             cg_position=Point3([1250.0, 0.0, 450.0]),

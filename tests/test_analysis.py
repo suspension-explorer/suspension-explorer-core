@@ -206,10 +206,12 @@ def _assert_reference_matches(
         if expected_value is None:
             assert actual.metrics[key] is None
         else:
+            # A lateral roll center near zero comes from front-view centers tens
+            # of meters away, which magnify the position tolerance above.
             assert actual.metrics[key] == pytest.approx(
                 expected_value,
                 rel=1e-7,
-                abs=1e-8,
+                abs=1e-6,
             )
     assert actual.corner_metrics.keys() == expected.corner_metrics.keys()
     for side, expected_row in expected.corner_metrics.items():

@@ -180,17 +180,15 @@ def _build_steering_metrics(
     )
 
 
-def _build_default_corner_metrics() -> tuple[MetricDefinition, ...]:
-    """
-    Build the default corner metric catalog.
+def _build_instant_center_metrics(
+    *,
+    column_suffix: str = "",
+    label_suffix: str = ", Geometric",
+) -> tuple[MetricDefinition, ...]:
+    """Build one catalog family around the instant centers in the context.
 
     Imports are deferred to avoid circular dependencies at module level.
     """
-    from kinematics.core.metrics.angles import (
-        calculate_camber,
-        calculate_steer,
-        calculate_toe,
-    )
     from kinematics.core.metrics.anti_geometry import (
         calculate_anti_dive_pct,
         calculate_anti_lift_pct,
@@ -205,14 +203,6 @@ def _build_default_corner_metrics() -> tuple[MetricDefinition, ...]:
         calculate_fvsa_length,
         calculate_svsa_length,
     )
-    from kinematics.core.metrics.travel import (
-        calculate_contact_patch_lateral_migration,
-        calculate_damper_length,
-        calculate_half_track,
-        calculate_spring_length,
-        calculate_wheel_center_recession,
-        calculate_wheel_travel,
-    )
 
     def _ic_coord(attr: str, axis: Axis) -> Callable[[MetricContext], float | None]:
         def extract(ctx: MetricContext) -> float | None:
@@ -221,6 +211,91 @@ def _build_default_corner_metrics() -> tuple[MetricDefinition, ...]:
             return None if ic is None else float(ic[axis])
 
         return extract
+
+    def definition(
+        name: str,
+        compute: Callable[[MetricContext], float | None],
+        label: str,
+        unit: MetricUnit,
+    ) -> MetricDefinition:
+        return MetricDefinition(
+            f"{name}{column_suffix}",
+            compute,
+            f"{label}{label_suffix}",
+            unit,
+        )
+
+    return (
+        definition(
+            "svic_x", _ic_coord("side_view_ic", Axis.X), "SVIC X", MetricUnit.MM
+        ),
+        definition(
+            "svic_z", _ic_coord("side_view_ic", Axis.Z), "SVIC Z", MetricUnit.MM
+        ),
+        definition("svsa_length", calculate_svsa_length, "SVSA Length", MetricUnit.MM),
+        definition("svsa_angle", calculate_svsa_angle, "SVSA Angle", MetricUnit.DEG),
+        definition(
+            "fvic_y", _ic_coord("front_view_ic", Axis.Y), "FVIC Y", MetricUnit.MM
+        ),
+        definition(
+            "fvic_z", _ic_coord("front_view_ic", Axis.Z), "FVIC Z", MetricUnit.MM
+        ),
+        definition("fvsa_length", calculate_fvsa_length, "FVSA Length", MetricUnit.MM),
+        definition(
+            "anti_dive", calculate_anti_dive_pct, "Anti-Dive", MetricUnit.PERCENT
+        ),
+        definition(
+            "anti_lift", calculate_anti_lift_pct, "Anti-Lift", MetricUnit.PERCENT
+        ),
+        definition(
+            "anti_squat", calculate_anti_squat_pct, "Anti-Squat", MetricUnit.PERCENT
+        ),
+        definition(
+            "braking_anti_ratio",
+            calculate_braking_anti_ratio,
+            "Braking Anti Ratio",
+            MetricUnit.DIMENSIONLESS,
+        ),
+        definition(
+            "braking_anti_angle",
+            calculate_braking_anti_angle,
+            "Braking Anti Angle",
+            MetricUnit.DEG,
+        ),
+        definition(
+            "traction_anti_ratio",
+            calculate_traction_anti_ratio,
+            "Traction Anti Ratio",
+            MetricUnit.DIMENSIONLESS,
+        ),
+        definition(
+            "traction_anti_angle",
+            calculate_traction_anti_angle,
+            "Traction Anti Angle",
+            MetricUnit.DEG,
+        ),
+    )
+
+
+def _build_default_corner_metrics() -> tuple[MetricDefinition, ...]:
+    """
+    Build the default corner metric catalog.
+
+    Imports are deferred to avoid circular dependencies at module level.
+    """
+    from kinematics.core.metrics.angles import (
+        calculate_camber,
+        calculate_steer,
+        calculate_toe,
+    )
+    from kinematics.core.metrics.travel import (
+        calculate_contact_patch_lateral_migration,
+        calculate_damper_length,
+        calculate_half_track,
+        calculate_spring_length,
+        calculate_wheel_center_recession,
+        calculate_wheel_travel,
+    )
 
     return (
         MetricDefinition("camber", calculate_camber, "Camber", MetricUnit.DEG),
@@ -237,24 +312,7 @@ def _build_default_corner_metrics() -> tuple[MetricDefinition, ...]:
             "Steer Angle",
             MetricUnit.DEG,
         ),
-        MetricDefinition(
-            "svic_x", _ic_coord("side_view_ic", Axis.X), "SVIC X", MetricUnit.MM
-        ),
-        MetricDefinition(
-            "svic_z", _ic_coord("side_view_ic", Axis.Z), "SVIC Z", MetricUnit.MM
-        ),
-        MetricDefinition(
-            "svsa_length", calculate_svsa_length, "SVSA Length", MetricUnit.MM
-        ),
-        MetricDefinition(
-            "fvic_y", _ic_coord("front_view_ic", Axis.Y), "FVIC Y", MetricUnit.MM
-        ),
-        MetricDefinition(
-            "fvic_z", _ic_coord("front_view_ic", Axis.Z), "FVIC Z", MetricUnit.MM
-        ),
-        MetricDefinition(
-            "fvsa_length", calculate_fvsa_length, "FVSA Length", MetricUnit.MM
-        ),
+        *_build_instant_center_metrics(),
         MetricDefinition(
             "wheel_travel", calculate_wheel_travel, "Wheel Travel", MetricUnit.MM
         ),
@@ -288,51 +346,6 @@ def _build_default_corner_metrics() -> tuple[MetricDefinition, ...]:
             "Spring Length",
             MetricUnit.MM,
         ),
-        MetricDefinition(
-            "svsa_angle", calculate_svsa_angle, "SVSA Angle", MetricUnit.DEG
-        ),
-        MetricDefinition(
-            "anti_dive",
-            calculate_anti_dive_pct,
-            "Anti-Dive",
-            MetricUnit.PERCENT,
-        ),
-        MetricDefinition(
-            "anti_lift",
-            calculate_anti_lift_pct,
-            "Anti-Lift",
-            MetricUnit.PERCENT,
-        ),
-        MetricDefinition(
-            "anti_squat",
-            calculate_anti_squat_pct,
-            "Anti-Squat",
-            MetricUnit.PERCENT,
-        ),
-        MetricDefinition(
-            "braking_anti_ratio",
-            calculate_braking_anti_ratio,
-            "Braking Anti Ratio",
-            MetricUnit.DIMENSIONLESS,
-        ),
-        MetricDefinition(
-            "braking_anti_angle",
-            calculate_braking_anti_angle,
-            "Braking Anti Angle",
-            MetricUnit.DEG,
-        ),
-        MetricDefinition(
-            "traction_anti_ratio",
-            calculate_traction_anti_ratio,
-            "Traction Anti Ratio",
-            MetricUnit.DIMENSIONLESS,
-        ),
-        MetricDefinition(
-            "traction_anti_angle",
-            calculate_traction_anti_angle,
-            "Traction Anti Angle",
-            MetricUnit.DEG,
-        ),
     )
 
 
@@ -358,6 +371,23 @@ def physical_steering_metric_keys() -> frozenset[str]:
     while keeping their ``*_virtual`` counterparts.
     """
     return frozenset(metric.column_name for metric in _build_steering_metrics())
+
+
+def get_motion_instant_center_metrics() -> tuple[MetricDefinition, ...]:
+    """Return the instant-center family for the motion-derived context."""
+    return _build_instant_center_metrics(
+        column_suffix="_motion",
+        label_suffix=", Motion",
+    )
+
+
+def geometric_instant_center_metric_keys() -> frozenset[str]:
+    """Column names of the family evaluated on geometric instant centers.
+
+    Architectures without geometric instant centers omit exactly these columns
+    while keeping their ``*_motion`` counterparts.
+    """
+    return frozenset(metric.column_name for metric in _build_instant_center_metrics())
 
 
 def get_default_corner_derivative_metrics(

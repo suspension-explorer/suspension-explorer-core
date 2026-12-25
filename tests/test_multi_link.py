@@ -25,6 +25,8 @@ PHYSICAL_STEERING_KEYS = (
     "mechanical_trail",
 )
 
+GEOMETRIC_INSTANT_CENTER_KEYS = ("svic_x", "svic_z", "fvic_y", "fvic_z", "anti_dive")
+
 
 @pytest.fixture
 def multi_link() -> MultiLinkSuspension:
@@ -105,9 +107,12 @@ def test_metrics_report_virtual_steering_family_only(multi_link):
     assert row["kpi_virtual"] == pytest.approx(13.0, abs=0.3)
     assert row["caster_virtual"] == pytest.approx(4.0, abs=0.3)
 
-    # Undefined plane-intersection instant centers degrade to None.
-    assert row["svic_x"] is None
-    assert row["fvic_y"] is None
+    # Without wishbone planes, only the motion-derived instant centers exist.
+    for key in GEOMETRIC_INSTANT_CENTER_KEYS:
+        assert key not in row
+        assert f"{key}_motion" in row
+    assert row["svic_x_motion"] is not None
+    assert row["fvic_y_motion"] is not None
 
 
 def test_metric_metadata_matches_emitted_columns(multi_link):
@@ -115,6 +120,9 @@ def test_metric_metadata_matches_emitted_columns(multi_link):
     for key in PHYSICAL_STEERING_KEYS:
         assert key not in specs
         assert f"{key}_virtual" in specs
+    for key in GEOMETRIC_INSTANT_CENTER_KEYS:
+        assert key not in specs
+        assert f"{key}_motion" in specs
 
 
 def test_axle_builds_mirrors_and_solves():

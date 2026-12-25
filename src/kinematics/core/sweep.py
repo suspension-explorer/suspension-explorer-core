@@ -29,7 +29,7 @@ either of these two.
 """
 
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,9 +40,13 @@ from kinematics.core.diagnostics import (
     DiagnosticSeverity,
     diagnose_sweep,
 )
+from kinematics.core.instant_centers import (
+    MotionInstantCenterResult,
+    compute_motion_instant_centers_for_states,
+)
 from kinematics.core.metrics.main import AxleMetricRows, MetricRow
 from kinematics.core.points.derived.manager import DerivedPointsManager
-from kinematics.core.primitives.point_ref import PointKey
+from kinematics.core.primitives.point_ref import PointKey, Side
 from kinematics.core.screw_axis import ScrewAxisStatus
 from kinematics.core.sensitivity import (
     StateConstraintTangentSpace,
@@ -365,12 +369,18 @@ def compute_sweep_metrics(
         states,
         constraint_tangent_spaces=constraint_spaces,
     )
+    motion_instant_centers = compute_motion_instant_centers_for_states(
+        suspension,
+        states,
+        constraint_tangent_spaces=constraint_spaces,
+    )
     return _compute_sweep_metrics_from_tangents(
         suspension,
         states,
         tangents,
         derivative_error,
         steering_response_axes,
+        motion_instant_centers,
     )
 
 
@@ -419,6 +429,8 @@ def _compute_sweep_metrics_from_tangents(
     derivative_error: str | None,
     steering_response_axes: tuple[tuple[SteeringResponseAxisResult, ...], ...]
     | None = None,
+    motion_instant_centers: Sequence[Mapping[Side, MotionInstantCenterResult]]
+    | None = None,
 ) -> SweepMetricsResult:
     """Evaluate metrics from an already-computed tangent bundle."""
     if suspension.config is None:
@@ -436,6 +448,11 @@ def _compute_sweep_metrics_from_tangents(
             (
                 steering_response_axes[index]
                 if steering_response_axes is not None
+                else None
+            ),
+            (
+                motion_instant_centers[index]
+                if motion_instant_centers is not None
                 else None
             ),
         )
@@ -536,6 +553,35 @@ def _steering_axis_issues(
             )
         )
     return issues
+
+
+def _instant_center_issues(
+    per_state: Sequence[Mapping[Side, MotionInstantCenterResult]],
+    steps: Sequence[int],
+) -> list[DiagnosticIssue]:
+    """Summarize states without motion-derived instant centers in one diagnostic."""
+    unavailable = [
+        (step, side, result)
+        for step, results in zip(steps, per_state, strict=True)
+        for side, result in results.items()
+        if result.centers is None
+    ]
+    if not unavailable:
+        return []
+    first_step, first_side, first_result = unavailable[0]
+    return [
+        DiagnosticIssue(
+            step=first_step,
+            category=DiagnosticCategory.INSTANT_CENTERS,
+            severity=DiagnosticSeverity.WARNING,
+            message=(
+                f"Motion-derived instant centers unavailable for {len(unavailable)} "
+                f"upright frame(s); first at step {first_step} for the "
+                f"{first_side.name.lower()} upright. {first_result.message}"
+            ),
+            value=None,
+        )
+    ]
 
 
 def _failure_issues(
@@ -669,12 +715,18 @@ def _evaluate_finalized_sweep(
         states,
         constraint_tangent_spaces=constraint_spaces,
     )
+    motion_instant_centers = compute_motion_instant_centers_for_states(
+        suspension,
+        states,
+        constraint_tangent_spaces=constraint_spaces,
+    )
     metrics = _compute_sweep_metrics_from_tangents(
         suspension,
         states,
         tangents,
         derivative_error,
         steering_response_axes,
+        motion_instant_centers,
     )
     try:
         diagnostics = list(
@@ -702,6 +754,7 @@ def _evaluate_finalized_sweep(
     diagnostics.extend(_failure_issues(failures, sweep_config.n_steps))
     diagnostics.extend(_derivative_issues(metrics, steps))
     diagnostics.extend(_steering_axis_issues(steering_response_axes, steps))
+    diagnostics.extend(_instant_center_issues(motion_instant_centers, steps))
     return EvaluatedSweep(
         states=states,
         solver_stats=solver_stats,

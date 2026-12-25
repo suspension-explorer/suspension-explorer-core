@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING, cast
 
 from kinematics.core.enums import Scope
 from kinematics.core.metrics.catalog import (
+    geometric_instant_center_metric_keys,
     get_default_corner_derivative_metrics,
     get_default_corner_metrics,
+    get_motion_instant_center_metrics,
     get_virtual_steering_metrics,
     physical_steering_metric_keys,
 )
@@ -61,6 +63,8 @@ def split_flat_key(key: str) -> tuple[str, str | None]:
     return key, None
 
 
+_GEOMETRIC_ROLL_CENTER_KEYS = frozenset({"roll_center_y", "roll_center_z"})
+
 _AXLE_BASE_SPECS = (
     MetricSpec("heave", "Heave", MetricUnit.MM, MetricKind.STATE, Scope.AXLE),
     MetricSpec("roll", "Roll", MetricUnit.DEG, MetricKind.STATE, Scope.AXLE),
@@ -88,14 +92,28 @@ _AXLE_BASE_SPECS = (
     ),
     MetricSpec(
         "roll_center_y",
-        "Roll Center Y",
+        "Roll Center Y, Geometric",
         MetricUnit.MM,
         MetricKind.STATE,
         Scope.AXLE,
     ),
     MetricSpec(
         "roll_center_z",
-        "Roll Center Z",
+        "Roll Center Z, Geometric",
+        MetricUnit.MM,
+        MetricKind.STATE,
+        Scope.AXLE,
+    ),
+    MetricSpec(
+        "roll_center_y_motion",
+        "Roll Center Y, Motion",
+        MetricUnit.MM,
+        MetricKind.STATE,
+        Scope.AXLE,
+    ),
+    MetricSpec(
+        "roll_center_z_motion",
+        "Roll Center Z, Motion",
         MetricUnit.MM,
         MetricKind.STATE,
         Scope.AXLE,
@@ -142,7 +160,10 @@ def all_static_metric_specs() -> tuple[MetricSpec, ...]:
             MetricKind.STATE,
             Scope.CORNER,
         )
-        for metric in get_default_corner_metrics()
+        for metric in (
+            *get_default_corner_metrics(),
+            *get_motion_instant_center_metrics(),
+        )
     )
     specs = corner + _AXLE_BASE_SPECS
     _validate_unique(specs)
@@ -168,6 +189,9 @@ def metric_specs_for_suspension(suspension: Suspension) -> dict[str, MetricSpec]
     state_specs = list(all_static_metric_specs())
     if not _physical_steering_axis_available(suspension):
         omitted = physical_steering_metric_keys()
+        state_specs = [spec for spec in state_specs if spec.key not in omitted]
+    if not _geometric_instant_centers_available(suspension):
+        omitted = geometric_instant_center_metric_keys() | _GEOMETRIC_ROLL_CENTER_KEYS
         state_specs = [spec for spec in state_specs if spec.key not in omitted]
     if suspension.steering_actuator_coordinate() is not None:
         state_specs.extend(
@@ -227,6 +251,13 @@ def _physical_steering_axis_available(suspension: Suspension) -> bool:
         )
     corner = cast("CornerSuspension", suspension)
     return corner.steering_axis_points() is not None
+
+
+def _geometric_instant_centers_available(suspension: Suspension) -> bool:
+    """Return whether the architecture defines geometric instant centers."""
+    if suspension.is_axle:
+        return cast("AxleSuspension", suspension).has_geometric_instant_centers
+    return cast("CornerSuspension", suspension).HAS_GEOMETRIC_INSTANT_CENTERS
 
 
 def _merge_specs(

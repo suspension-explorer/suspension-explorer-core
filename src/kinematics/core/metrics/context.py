@@ -16,12 +16,13 @@ from typing import TYPE_CHECKING
 
 from kinematics.core.enums import PointID
 from kinematics.core.metrics.steering import SteeringAxis
-from kinematics.core.primitives.geometry import Direction3, Point3
+from kinematics.core.primitives.geometry import Direction3, Point3, Vector3
 from kinematics.core.road import RoadPlane
 from kinematics.core.schema.config import SuspensionConfig
 from kinematics.core.state import SuspensionState
 
 if TYPE_CHECKING:
+    from kinematics.core.instant_centers import InstantCenters
     from kinematics.core.suspensions.corner.base import CornerSuspension
 
 
@@ -43,6 +44,7 @@ class MetricContext:
     config: SuspensionConfig
     road: RoadPlane
     _steering_axis: SteeringAxis | None
+    _motion_instant_centers: InstantCenters | None
 
     def __init__(
         self,
@@ -51,12 +53,14 @@ class MetricContext:
         config: SuspensionConfig,
         road: RoadPlane | None = None,
         steering_axis: SteeringAxis | None = None,
+        motion_instant_centers: InstantCenters | None = None,
     ) -> None:
         """Resolve one axle-local road datum in chassis coordinates."""
         self.state = state
         self.suspension = suspension
         self.config = config
         self._steering_axis = steering_axis
+        self._motion_instant_centers = motion_instant_centers
         self.road = (
             road
             if road is not None
@@ -80,13 +84,34 @@ class MetricContext:
 
     @cached_property
     def side_view_ic(self) -> Point3 | None:
-        """Return the side-view instant center in chassis coordinates."""
+        """Return the side-view instant center in chassis coordinates.
+
+        This is the motion-derived center when the context was given one, and
+        otherwise the architecture's geometric construction.
+        """
+        if self._motion_instant_centers is not None:
+            return self._motion_instant_centers.side_view
         return self.suspension.compute_side_view_instant_center(self.state)
 
     @cached_property
     def front_view_ic(self) -> Point3 | None:
-        """Return the front-view instant center in chassis coordinates."""
+        """Return the front-view instant center in chassis coordinates.
+
+        The source is selected as for :attr:`side_view_ic`.
+        """
+        if self._motion_instant_centers is not None:
+            return self._motion_instant_centers.front_view
         return self.suspension.compute_front_view_instant_center(self.state)
+
+    @cached_property
+    def contact_center_bump_rate(self) -> Vector3 | None:
+        """Return the upright-fixed contact-center rate in bump.
+
+        None when the context uses the architecture's geometric instant centers.
+        """
+        if self._motion_instant_centers is None:
+            return None
+        return self._motion_instant_centers.contact_center_rate
 
     @cached_property
     def wheel_center(self) -> Point3:

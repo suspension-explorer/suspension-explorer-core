@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, override
 
@@ -26,7 +26,9 @@ from kinematics.core.suspensions.base import Suspension
 
 if TYPE_CHECKING:
     from kinematics.core.coordinates import ArmAngleCoordinate
+    from kinematics.core.instant_centers import MotionInstantCenterResult
     from kinematics.core.metrics.main import MetricRow
+    from kinematics.core.primitives.point_ref import Side
     from kinematics.core.sensitivity import TangentField
     from kinematics.core.steering_axis import SteeringResponseAxisResult
 
@@ -45,6 +47,10 @@ class CornerSuspension(Suspension):
     """
 
     TYPE_KEY: ClassVar[SuspensionType]
+
+    # Whether wishbone planes or a pivot axis define geometric instant centers.
+    # The geometric metric family is omitted for architectures without them.
+    HAS_GEOMETRIC_INSTANT_CENTERS: ClassVar[bool] = True
 
     @override
     def reported_type_key(self) -> SuspensionType:
@@ -177,6 +183,7 @@ class CornerSuspension(Suspension):
         state: SuspensionState,
         tangents: Sequence[TangentField] | None = None,
         steering_response_axes: Sequence[SteeringResponseAxisResult] | None = None,
+        motion_instant_centers: Mapping[Side, MotionInstantCenterResult] | None = None,
     ) -> MetricRow:
         """Compute one corner metric row, including derivatives when tangents exist."""
         if self.config is None:
@@ -189,5 +196,10 @@ class CornerSuspension(Suspension):
             tangents,
             steering_response_axis=(
                 axis_results[0] if len(axis_results) == 1 else None
+            ),
+            motion_instant_centers=(
+                None
+                if motion_instant_centers is None
+                else motion_instant_centers[self.side].centers
             ),
         )
